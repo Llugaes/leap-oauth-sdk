@@ -9,7 +9,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from leap_oauth_sdk import AccessTokenVerifier, BrowserClientConfig, BrowserSSO, LeapAuthConfig
+from leap_oauth_sdk import BrowserClientConfig, BrowserSSO, LeapAuthConfig
 
 ISSUER = "https://auth.example.com"
 AUDIENCE = "example-service"
@@ -92,19 +92,62 @@ def browser_client() -> BrowserClientConfig:
 
 
 @pytest.fixture
-def sso(config: LeapAuthConfig, browser_client: BrowserClientConfig, key: SigningKey) -> BrowserSSO:
-    verifier = AccessTokenVerifier(config, jwks={"keys": [key.jwk]})
-    return BrowserSSO(config, browser_client, verifier)
+def browser_claims(claims, browser_client):
+    def build(**overrides):
+        payload = claims()
+        for field in ("principal_type", "status", "display_name", "email"):
+            payload.pop(field, None)
+        payload.update(
+            sub="feishu:user_id:UserOne",
+            ver="sakamoto_feishu_access_token.v2",
+            person={
+                "user_id": "UserOne",
+                "union_id": None,
+                "status": "unknown",
+                "name": "User One",
+                "email": "user@example.com",
+            },
+            client_id=browser_client.client_id,
+            feishu_tenant="tenant-test",
+            purpose="access",
+        )
+        payload.update(overrides)
+        return {name: value for name, value in payload.items() if value is not None}
+
+    return build
 
 
 @pytest.fixture
-def token_response(
-    key: SigningKey, claims: Callable[..., dict[str, Any]]
-) -> Callable[..., dict[str, Any]]:
+def browser_key(key):
+    class BrowserKey:
+        jwk = key.jwk
+
+        def sign(self, claims, **header):
+            return key.sign(claims, **{"typ": "at+jwt", **header})
+
+    return BrowserKey()
+
+
+@pytest.fixture
+def sso(config, browser_client, browser_key) -> BrowserSSO:
+    from leap_oauth_sdk.native import NativeAccessTokenVerifier
+
+    verifier = NativeAccessTokenVerifier(
+        config,
+        jwks={"keys": [browser_key.jwk]},
+        expected_feishu_tenant="tenant-test",
+        required_purpose="access",
+        allowed_channels=("feishu_oauth",),
+    )
+    return BrowserSSO(config, browser_client, verifier, expected_feishu_tenant="tenant-test")
+
+
+@pytest.fixture
+def token_response(browser_key, browser_claims) -> Callable[..., dict[str, Any]]:
     def build(refresh_token: str = "rt-1", **overrides: Any) -> dict[str, Any]:
-        payload = claims(**{"browser_sid": "bsid-1", **overrides})
+        payload = browser_claims(**{"browser_sid": "bsid-1", **overrides})
         return {
-            "access_token": key.sign(payload),
+            "access_token": browser_key.sign(payload),
             "token_type": "Bearer",
             "expires_in": payload.get("exp", 0) - int(time.time()),
             "refresh_token": refresh_token,

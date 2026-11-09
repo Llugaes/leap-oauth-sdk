@@ -32,6 +32,38 @@ def payload(key: SigningKey, client_id: str):
     }
 
 
+@pytest.mark.parametrize("browser_sid", [None, "", " ", " sid", "sid ", "sid\n", 1])
+def test_native_browser_binding_requires_an_exact_nonempty_session(
+    config, browser_client, key, browser_sid
+):
+    from leap_oauth_sdk.native import NativeAccessTokenVerifier
+
+    verifier = NativeAccessTokenVerifier(
+        config,
+        jwks={"keys": [key.jwk]},
+        expected_feishu_tenant="tenant-test",
+        required_purpose="access",
+        allowed_channels=("feishu_oauth",),
+    )
+    body = payload(key, browser_client.client_id)
+    import jwt
+
+    claims = jwt.decode(body["access_token"], options={"verify_signature": False})
+    claims["browser_sid"] = browser_sid
+    body["access_token"] = key.sign(claims, typ="at+jwt")
+    sso = BrowserSSO(
+        config,
+        browser_client,
+        verifier,
+        expected_feishu_tenant="tenant-test",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))
+        ),
+    )
+    with pytest.raises(OAuthSDKError, match="not bound"):
+        sso.exchange_code("one-time-code", "verifier")
+
+
 def test_explicit_native_browser_exchange_refresh_and_online_check(config, browser_client, key):
     from leap_oauth_sdk.native import NativeAccessTokenVerifier
 
@@ -74,10 +106,12 @@ def test_explicit_native_browser_exchange_refresh_and_online_check(config, brows
 
 
 def test_browser_never_uses_other_profiles_verifier_or_verified_context(
-    config, browser_client, key, sso, claims
+    config, browser_client, key, claims
 ):
+    from leap_oauth_sdk import AccessTokenVerifier
     from leap_oauth_sdk.native import NativeAccessTokenVerifier
 
+    legacy_verifier = AccessTokenVerifier(config, jwks={"keys": [key.jwk]})
     native = NativeAccessTokenVerifier(
         config,
         jwks={"keys": [key.jwk]},
@@ -91,7 +125,7 @@ def test_browser_never_uses_other_profiles_verifier_or_verified_context(
         BrowserSSO(
             config,
             browser_client,
-            sso.verifier,
+            legacy_verifier,
             token_profile="feishu_native_v2",
             expected_feishu_tenant="tenant-test",
         )
@@ -104,12 +138,11 @@ def test_browser_never_uses_other_profiles_verifier_or_verified_context(
         token_profile="feishu_native_v2",
         expected_feishu_tenant="tenant-test",
     )
-    legacy = sso.verifier.verify(key.sign(claims(browser_sid="old-browser")))
+    legacy = legacy_verifier.verify(key.sign(claims(browser_sid="old-browser")))
     with pytest.raises(OAuthSDKError):
         native_sso.check_session("unused", verified=legacy)
-    final_token = payload(key, browser_client.client_id)["access_token"]
     with pytest.raises(OAuthSDKError):
-        sso.check_session(final_token)
+        native_sso.check_session(key.sign(claims(browser_sid="old-browser")))
 
 
 @pytest.mark.asyncio

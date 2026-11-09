@@ -27,7 +27,7 @@ from leap_oauth_sdk import (
 from .conftest import AUDIENCE, LOGOUT_URL, SESSION_URL, TOKEN_URL, FakeClock
 
 SECRET = "s" * 32
-ACTIVE = {"active": True, "subject_id": "usr_1", "audience": AUDIENCE}
+ACTIVE = {"active": True, "subject_id": "feishu:user_id:UserOne", "audience": AUDIENCE}
 
 
 def test_cipher_round_trip_and_rejections() -> None:
@@ -73,13 +73,13 @@ def manager(sso: BrowserSSO, mono: FakeClock) -> CookieSessionManager:
 
 
 @pytest.fixture
-def cookie(manager: CookieSessionManager, key, claims) -> Callable[..., str]:
+def cookie(manager: CookieSessionManager, browser_key, browser_claims) -> Callable[..., str]:
     def build(expires_in: int = 300, refresh_token: str = "rt-1", **extra: str) -> str:
         exp = int(time.time()) + expires_in
-        token = key.sign(claims(browser_sid="bsid-1", exp=exp))
+        token = browser_key.sign(browser_claims(browser_sid="bsid-1", exp=exp))
         return manager.encode(
             CookieSession(
-                subject_id="usr_1",
+                subject_id="feishu:user_id:UserOne",
                 access_token=token,
                 refresh_token=refresh_token,
                 expires_at=exp,
@@ -98,7 +98,7 @@ def test_fresh_cookie_is_checked_online_without_refresh(manager, cookie) -> None
 
     result = manager.resolve(cookie(csrf="c1"))
 
-    assert result.context.subject_id == "usr_1"
+    assert result.context.subject_id == "feishu:user_id:UserOne"
     assert result.cookie is None
     assert result.session.extra == {"csrf": "c1"}
     assert session_route.call_count == 1 and not token_route.called
@@ -200,7 +200,9 @@ async def test_async_failed_refresh_is_not_cached(manager, cookie, token_respons
     assert token_route.call_count == 2
 
 
-def test_missing_invalid_or_expired_cookie_requires_sign_in(manager, key, claims) -> None:
+def test_missing_invalid_or_expired_cookie_requires_sign_in(
+    manager, browser_key, browser_claims
+) -> None:
     for value in (None, "", "garbage", CookieCipher("x" * 32).encrypt({"v": 1})):
         with pytest.raises(ReauthRequired) as exc_info:
             manager.resolve(value)
@@ -208,13 +210,13 @@ def test_missing_invalid_or_expired_cookie_requires_sign_in(manager, key, claims
     wrong_version = CookieCipher(SECRET).encrypt({"v": 99})
     assert manager.load(wrong_version) is None
     broken = CookieCipher(SECRET).encrypt(
-        {"v": 1, "sub": "usr_1", "at": "a", "rt": "r", "exp": "soon"}
+        {"v": 1, "sub": "feishu:user_id:UserOne", "at": "a", "rt": "r", "exp": "soon"}
     )
     assert manager.load(broken) is None
 
     expired = manager.encode(
         CookieSession(
-            "usr_1",
+            "feishu:user_id:UserOne",
             "a",
             "r",
             expires_at=int(time.time()) + 300,
@@ -227,13 +229,18 @@ def test_missing_invalid_or_expired_cookie_requires_sign_in(manager, key, claims
 
 
 @respx.mock
-def test_session_check_subject_must_match_cookie(manager, key, claims) -> None:
+def test_session_check_subject_must_match_cookie(manager, browser_key, browser_claims) -> None:
     respx.post(SESSION_URL).mock(
-        return_value=httpx.Response(200, json={**ACTIVE, "subject_id": "usr_2"})
+        return_value=httpx.Response(200, json={**ACTIVE, "subject_id": "feishu:user_id:Other"})
     )
     exp = int(time.time()) + 300
     value = manager.encode(
-        CookieSession("usr_2", key.sign(claims(browser_sid="bsid-1", exp=exp)), "r", expires_at=exp)
+        CookieSession(
+            "feishu:user_id:Other",
+            browser_key.sign(browser_claims(browser_sid="bsid-1", exp=exp)),
+            "r",
+            expires_at=exp,
+        )
     )
     with pytest.raises(InvalidResponse):
         manager.resolve(value)  # token says usr_1, server says usr_2
@@ -293,6 +300,10 @@ async def test_async_logout(manager, cookie, token_response) -> None:
 
 def test_oversized_cookie_and_options(manager, sso) -> None:
     with pytest.raises(InvalidResponse):
-        manager.encode(CookieSession("usr_1", "a" * 4000, "r", expires_at=int(time.time()) + 300))
+        manager.encode(
+            CookieSession(
+                "feishu:user_id:UserOne", "a" * 4000, "r", expires_at=int(time.time()) + 300
+            )
+        )
     with pytest.raises(ValueError):
         CookieSessionManager(sso, CookieCipher(SECRET), refresh_margin_seconds=-1)

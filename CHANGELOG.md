@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0.dev1 (unreleased)
+
+- Retire human-v1 browser, transition and self-binding APIs; native browser tenant remains explicit.
+- Preserve machine v1 verification, native directory, normal OAuth, cookie and refresh semantics.
+- Keep recovery mapping/export only in submodules until dependent recovery tools retire.
+- Breaking 0.x minor: migrate consumers before changing their exact dependency pins.
+
 ## 0.5.0.dev7 (2026-11-06)
 
 - Add explicit `is_platform_owner_probe` for verified, resource-bound installation

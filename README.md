@@ -18,13 +18,15 @@ uv add leap-oauth-sdk
 
 Python 3.12 or newer.
 
-## C-X export verification (0.5.0.dev4)
+## Recovery-only C-X export verification
 
 `verify_identity_binding_export` verifies a bounded, signed identity-binding export. It does
 not accept access tokens, fetch people, change grants or activate a migration.
 
 ```python
-from leap_oauth_sdk import IdentityBindingExportRejected, verify_identity_binding_export
+from leap_oauth_sdk.identity_binding_export import (
+    IdentityBindingExportRejected, verify_identity_binding_export,
+)
 
 try:
     export = verify_identity_binding_export(
@@ -47,7 +49,7 @@ no HTTP call. All verification failures use the same fixed rejection message.
 `VerifiedExport` and its items are immutable. C-X has no implicit freshness or permission
 meaning; the caller owns the pinned proof, file limits and activation decision.
 
-The six public exports are `EXPORT_TYP`, `EXPORT_VER`, `EXPORT_MAX_ITEMS`,
+The six submodule exports are `EXPORT_TYP`, `EXPORT_VER`, `EXPORT_MAX_ITEMS`,
 `IdentityBindingExportRejected`, `VerifiedExport` and `verify_identity_binding_export`.
 Static JWKS selection matches AS commit `3b499cd`, including its selected-key-only private
 material check. It reuses the SDK's existing `jwt.PyJWK.from_dict` conversion primitive;
@@ -76,120 +78,23 @@ recognize central eligibility without a local Owner list. It grants no business
 access or Owner role; keep it out of access checks and task snapshots. The
 original `is_platform_owner` helper and ordinary delegated access are unchanged.
 
-### Controlled migration support (0.5.0.dev2)
+### Migration API retirement (0.6.0.dev1)
 
-`allowed_channels` controls the strict native profile. For original v1 channels such as
-`device` or `bot`, pass a separate explicit `legacy_allowed_channels=("device", "bot", "feishu_oauth")`
-matching that service's original policy. It defaults to `allowed_channels`; it never broadens
-the native channel policy. Browser transition SSO requires both sets to contain only
-`feishu_oauth`, so a general MCP verifier cannot be reused as a browser verifier.
+Browser SSO accepts only `feishu_native_v2`; configure the existing tenant explicitly.
+`TransitionAccessTokenVerifier`, `TransitionIdentity`, `DualAccessTokenVerifier` and
+`SelfBindingResolver` are removed. Their old browser profiles are rejected at construction.
+Services must migrate their human request paths before upgrading this breaking 0.x minor.
+Existing pinned 0.5.x installations do not change when this version is published.
 
+`AccessTokenVerifier` and its v1 wire version remain available for service/bot callers.
+Mixed endpoints must reject human identities on that machine leg and use the native verifier
+for people. `select_native_profile` in `native` (also re-exported by `browser`) only selects
+a bounded header; the selected verifier still proves every signed identity claim.
 
-`leap_oauth_sdk.transition` provides an explicit temporary receiver for deployments that
-must keep valid v1 sessions working while moving to native keys. It is not enabled by
-default and does not change either existing token verifier.
-
-```python
-from leap_oauth_sdk import LeapAuthConfig
-from leap_oauth_sdk.transition import MigrationIdentityMap, TransitionAccessTokenVerifier
-
-# Trusted server material, validated before activation. Never accept a map from a request.
-identity_map = MigrationIdentityMap(
-    issuer="https://auth.example.com",
-    feishu_tenant="configured-tenant-key",
-    revision="verified-mapping-revision",
-    legacy_to_person={"usr_existing": "feishu:user_id:Exact-User"},
-)
-verifier = TransitionAccessTokenVerifier(
-    LeapAuthConfig(issuer=identity_map.issuer, audience="example-service"),
-    identity_map=identity_map,
-    required_purpose="access",
-    allowed_channels=("feishu_oauth",),
-)
-identity = verifier.verify(bearer_token)  # verify_async also supported
-# Read the storage format + mapping revision and grant in the same consistent transaction.
-assert current_mapping_revision == identity.mapping_revision
-stored_subject = identity_map.storage_subject(identity.person_key, current_storage_contract)
-```
-
-Both legal profiles identify the same `(issuer, person_key)`. `wire_subject`, `profile` and
-the signed `raw_claims` remain available for session checks and audit. A v1 result does not
-fabricate a native `person`, tenant claim or client ID. Only verified human v1 identities
-in the exact frozen mapping are accepted. Unknown aliases, duplicate mappings, invalid
-profiles and failed signatures are rejected; no email or display-name fallback exists.
-The selector decodes only a header of at most 4 KiB; native tokens retain the shared
-16 KiB strict envelope bound before PyJWT parses their payload. Legacy payloads retain
-the existing compatible registered-claims policy, including valid larger claim sets.
-
-`storage_subject(..., "principal_v1")` performs one exact reverse lookup for pre-existing
-rows; `"feishu_native_v2"` uses the person key directly. Never query both formats or select
-a second key after a denied lookup. The business owns transaction/epoch consistency, all
-writers, grants and revocation. The SDK does not activate a migration or provide a readiness
-proof for the supplied mapping.
-
-For browser sessions, explicitly pass this verifier to
-`BrowserSSO(..., token_profile="transition", expected_feishu_tenant=...)`, using only
-`required_purpose="access"` and both native/legacy channels restricted to `feishu_oauth`. Existing encrypted
-cookies retain their root/refresh credentials and extra fields; after successful identity
-verification the cookie subject becomes the canonical person key. Native browser client
-binding and online logout/revocation checks still apply.
-Transition browser mode requires `browser_client_id` on v1 browser tickets. Before
-activation, original browser tickets must have this binding or refresh normally through
-the original v1 path. An unbound ticket cannot be treated as belonging to this client.
-
-Remove the transition receiver and mapping only after an authoritative census proves all
-in-scope refresh families, clients and storage have migrated and old access tokens can no
-longer be valid. A fixed waiting period alone does not prove that condition. Runtime mapping
-or storage-state failures must not silently fall back to a previous identity format.
-The final receiver is strict native. Once cookie subjects have become person keys,
-rolling the receiver back to the old v1-only SDK would require users to sign in again.
-An issuance rollback must keep the transition receiver until its own exit conditions
-are satisfied. Cookies and encryption contexts must not be shared between tenants.
-
-### Online self binding and dual browser replies (0.5.0.dev3)
-
-`SelfBindingResolver` is a separate, opt-in client for a user's own identity mapping.
-Pass existing verifiers bound to this service's issuer and audience; it verifies the
-token locally before sending that same Bearer to `/api/identity/binding/self`.
-It never uses a directory/service credential or changes signed claims.
-
-```python
-from leap_oauth_sdk import (
-    SelfBinding, SelfBindingMissing, SelfBindingResolver, SelfBindingUnavailable,
-)
-
-resolver = SelfBindingResolver(
-    config,
-    legacy_verifier=legacy_verifier,
-    native_verifier=native_verifier,
-    enrollment="off",
-)
-result = resolver.resolve(access_token)  # resolve_async is also available
-if isinstance(result, SelfBinding):
-    # Select a storage format explicitly; this object does not grant permission.
-    legacy_key = result.legacy_subject
-    person_key = result.person_key
-    # Only lookup="person" identifies the canonical legacy storage key.
-elif isinstance(result, SelfBindingMissing):
-    pass  # Keep the existing v1 authorization path; never clear the login here.
-elif isinstance(result, SelfBindingUnavailable):
-    pass  # Treat this lookup as unavailable and allow a later retry.
-```
-
-Legacy and native indexes stay separate, so a legacy alias cannot become a native
-storage key. Freshness is capped by the server, the local cap and the verified token
-expiry; cache hits do not extend it. `epoch_invalidated()` reports only what this
-resolver instance has observed. OBO never calls the endpoint and can only reuse a
-still-fresh direct cache entry. Enrollment is unavailable in this release; no background
-threads, tasks, service credentials or new logins are created. Call `close()` when done.
-
-For browser refresh replies that can use either original token profile, use
-`BrowserSSO(..., token_profile="dual", verifier=DualAccessTokenVerifier(...),
-expected_feishu_tenant=...)`. The dual verifier takes the original `legacy` and `native`
-verifiers. A custom verifier implementing the same sync/async protocol is also accepted.
-Browser SSO does no mapping: it returns the verified wire identity and the AS's rotated
-refresh credential unchanged. Passing `expected_subject_id` to dual refresh is rejected
-before sending the request. The three existing browser profiles retain their behavior.
+The recovery-only `MigrationIdentityMap` data type and C-X export verifier remain in their
+submodules until dependent recovery tools retire. They are absent from top-level exports;
+neither accepts a live identity nor grants access. A recovery review date does not prove
+that every signed credential has expired.
 
 ### Strict native receiver
 
@@ -240,9 +145,8 @@ sso = BrowserSSO(
 ```
 
 `exchange_code`, `refresh` and `check_session` then use the native verifier, including their
-async variants. Browser identity must also match the registered client. Omitting
-`token_profile` keeps the existing Principal v1 behavior. No response triggers a retry using
-the other identity contract. PKCE, state, cookie encoding and `leap-sso.js` are unchanged.
+async variants. Browser identity must also match the registered client. Omitting `token_profile` selects native; the tenant is still mandatory. No response triggers
+a retry using another identity contract. PKCE, state, cookie encoding and `leap-sso.js` are unchanged.
 
 ### Native directory and grant selection
 
@@ -286,7 +190,7 @@ It fixes a test clock and contains full headers/claims: consumers sign each vect
 local test key, apply any `signature=tampered` marker and check its `accept` result. It is
 the same file for signing-side, resource-side and non-Python contract tests.
 
-## Verify an access token
+## Verify a machine access token
 
 Create one verifier per process and reuse it, so the JWKS cache is shared by all requests.
 
@@ -306,6 +210,8 @@ async def current_subject(bearer_token: str) -> str:
     except OAuthSDKError as exc:
         # exc.status is the suggested local HTTP status; exc.code is stable for logs.
         raise HTTPException(status_code=exc.status, detail={"error": exc.code})
+    if context.principal_type not in {"service", "bot"}:
+        raise HTTPException(status_code=403, detail={"error": "machine_identity_required"})
     return context.subject_id
 ```
 
@@ -401,6 +307,7 @@ sso = BrowserSSO(
         redirect_uri="https://app.example.com/auth/callback",  # exact registered callback
         resource="https://app.example.com/",
     ),
+    expected_feishu_tenant="configured-tenant-key",
 )
 ```
 

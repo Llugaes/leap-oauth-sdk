@@ -7,7 +7,6 @@ from .browser import (
     AuthorizationRequest,
     BrowserSession,
     BrowserSSO,
-    DualAccessTokenVerifier,
     LogoutScope,
     classify_response,
 )
@@ -19,14 +18,6 @@ from .cookie_session import (
     CookieSessionManager,
 )
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
-from .identity_binding_export import (
-    EXPORT_MAX_ITEMS,
-    EXPORT_TYP,
-    EXPORT_VER,
-    IdentityBindingExportRejected,
-    VerifiedExport,
-    verify_identity_binding_export,
-)
 from .members import (
     JsonFileMemberStore,
     Member,
@@ -46,22 +37,14 @@ from .principals import (
     PrincipalSelectionError,
     PrincipalStatus,
 )
-from .self_binding import (
-    SelfBinding,
-    SelfBindingMissing,
-    SelfBindingResolver,
-    SelfBindingResult,
-    SelfBindingUnavailable,
-)
 from .tokens import (
     AccessTokenContext,
     AccessTokenVerifier,
     RegisteredClaimsPolicy,
     VerifiedTokenClaims,
 )
-from .transition import MigrationIdentityMap, TransitionAccessTokenVerifier, TransitionIdentity
 
-__version__ = "0.5.0.dev7"
+__version__ = "0.6.0.dev1"
 
 
 def static_dir() -> Path:
@@ -70,12 +53,6 @@ def static_dir() -> Path:
 
 
 __all__ = [
-    "EXPORT_MAX_ITEMS",
-    "EXPORT_TYP",
-    "EXPORT_VER",
-    "IdentityBindingExportRejected",
-    "VerifiedExport",
-    "verify_identity_binding_export",
     "DEFAULT_TOKEN_VERSION",
     "ROTATION_IN_PROGRESS",
     "AccessTokenContext",
@@ -88,7 +65,6 @@ __all__ = [
     "CookieResolution",
     "CookieSession",
     "CookieSessionManager",
-    "DualAccessTokenVerifier",
     "Forbidden",
     "InvalidResponse",
     "JsonFileMemberStore",
@@ -101,7 +77,6 @@ __all__ = [
     "MemberService",
     "MemberSnapshot",
     "MemberStore",
-    "MigrationIdentityMap",
     "OAuthSDKError",
     "PickerResult",
     "PrincipalCandidate",
@@ -111,14 +86,7 @@ __all__ = [
     "ReauthRequired",
     "RegisteredClaimsPolicy",
     "Retryable",
-    "SelfBinding",
-    "SelfBindingMissing",
-    "SelfBindingResolver",
-    "SelfBindingResult",
-    "SelfBindingUnavailable",
     "StoredMembers",
-    "TransitionAccessTokenVerifier",
-    "TransitionIdentity",
     "VerifiedTokenClaims",
     "__version__",
     "classify_response",

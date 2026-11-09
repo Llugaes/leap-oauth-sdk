@@ -11,7 +11,6 @@ import pytest
 import respx
 
 from leap_oauth_sdk import (
-    AccessTokenVerifier,
     BrowserClientConfig,
     BrowserSSO,
     Forbidden,
@@ -21,12 +20,15 @@ from leap_oauth_sdk import (
     ReauthRequired,
     Retryable,
 )
+from leap_oauth_sdk.native import NativeAccessTokenVerifier
 
 from .conftest import AUDIENCE, ISSUER, LOGOUT_URL, SESSION_URL, TOKEN_URL
 
 
 def _form(request: httpx.Request) -> dict[str, str]:
-    return {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+    return {
+        browser_key: values[0] for browser_key, values in parse_qs(request.content.decode()).items()
+    }
 
 
 def test_browser_config_and_authorization_url(sso: BrowserSSO, browser_client) -> None:
@@ -39,7 +41,7 @@ def test_browser_config_and_authorization_url(sso: BrowserSSO, browser_client) -
         "resource": browser_client.resource,
     }
     url = urlsplit(sso.authorization_url(state="s", code_challenge="c"))
-    query = {key: values[0] for key, values in parse_qs(url.query).items()}
+    query = {browser_key: values[0] for browser_key, values in parse_qs(url.query).items()}
     assert url.netloc == "auth.example.com"
     assert query == {
         "response_type": "code",
@@ -72,7 +74,7 @@ def test_exchange_code_returns_verified_session(sso: BrowserSSO, token_response)
 
     session = sso.exchange_code("code-1", "v" * 43)
 
-    assert session.subject_id == "usr_1"
+    assert session.subject_id == "feishu:user_id:UserOne"
     assert session.refresh_token == "rt-1"
     assert session.context.browser_session_id == "bsid-1"
     assert session.auth_expires_at is not None
@@ -99,7 +101,7 @@ def test_refresh_sends_refresh_grant_and_checks_subject(sso: BrowserSSO, token_r
     route = respx.post(TOKEN_URL).mock(
         return_value=httpx.Response(200, json=token_response(refresh_token="rt-2"))
     )
-    assert sso.refresh("rt-1", expected_subject_id="usr_1").refresh_token == "rt-2"
+    assert sso.refresh("rt-1", expected_subject_id="feishu:user_id:UserOne").refresh_token == "rt-2"
     assert _form(route.calls.last.request) == {
         "grant_type": "refresh_token",
         "refresh_token": "rt-1",
@@ -169,7 +171,19 @@ def test_token_endpoint_errors_are_classified(sso: BrowserSSO, response, categor
     ("overrides", "category", "code"),
     [
         ({"aud": "other-service"}, ReauthRequired, "access_token_invalid"),
-        ({"status": "disabled"}, Forbidden, "access_token_principal_inactive"),
+        (
+            {
+                "person": {
+                    "user_id": "UserOne",
+                    "union_id": None,
+                    "status": "inactive",
+                    "name": "User One",
+                    "email": "user@example.com",
+                }
+            },
+            Forbidden,
+            "native_person_inactive",
+        ),
         ({"browser_sid": None}, InvalidResponse, "browser_session_unbound"),
     ],
 )
@@ -195,19 +209,21 @@ def test_missing_inputs_fail_before_network(sso: BrowserSSO) -> None:
 
 
 @respx.mock
-def test_check_session_verifies_locally_then_online(sso: BrowserSSO, key, claims) -> None:
-    token = key.sign(claims(browser_sid="bsid-1"))
+def test_check_session_verifies_locally_then_online(
+    sso: BrowserSSO, browser_key, browser_claims
+) -> None:
+    token = browser_key.sign(browser_claims(browser_sid="bsid-1"))
     route = respx.post(SESSION_URL).mock(
         return_value=httpx.Response(
-            200, json={"active": True, "subject_id": "usr_1", "audience": AUDIENCE}
+            200, json={"active": True, "subject_id": "feishu:user_id:UserOne", "audience": AUDIENCE}
         )
     )
-    assert sso.check_session(token).subject_id == "usr_1"
+    assert sso.check_session(token).subject_id == "feishu:user_id:UserOne"
     assert route.calls.last.request.headers["Authorization"] == "Bearer " + token
 
     for bad in (
-        key.sign(claims(browser_sid="bsid-1", exp=int(time.time()) - 120)),
-        key.sign(claims()),  # not a browser sign-in token
+        browser_key.sign(browser_claims(browser_sid="bsid-1", exp=int(time.time()) - 120)),
+        browser_key.sign(browser_claims()),  # not a browser sign-in token
     ):
         with pytest.raises(ReauthRequired):
             sso.check_session(bad)
@@ -215,17 +231,19 @@ def test_check_session_verifies_locally_then_online(sso: BrowserSSO, key, claims
 
 
 @respx.mock
-async def test_check_session_accepts_a_verified_context(sso: BrowserSSO, key, claims) -> None:
-    token = key.sign(claims(browser_sid="bsid-1"))
+async def test_check_session_accepts_a_verified_context(
+    sso: BrowserSSO, browser_key, browser_claims
+) -> None:
+    token = browser_key.sign(browser_claims(browser_sid="bsid-1"))
     respx.post(SESSION_URL).mock(
         return_value=httpx.Response(
-            200, json={"active": True, "subject_id": "usr_1", "audience": AUDIENCE}
+            200, json={"active": True, "subject_id": "feishu:user_id:UserOne", "audience": AUDIENCE}
         )
     )
     context = sso.verifier.verify(token)
     assert sso.check_session(token, verified=context) is context
     assert await sso.check_session_async(token, verified=context) is context
-    device = sso.verifier.verify(key.sign(claims()))
+    device = sso.verifier.verify(browser_key.sign(browser_claims()))
     with pytest.raises(ReauthRequired):
         sso.check_session(token, verified=device)
 
@@ -240,7 +258,10 @@ async def test_check_session_accepts_a_verified_context(sso: BrowserSSO, key, cl
         ),
         (httpx.Response(200, json={"active": False}), ReauthRequired, "browser_session_revoked"),
         (
-            httpx.Response(200, json={"active": True, "subject_id": "usr_2", "audience": AUDIENCE}),
+            httpx.Response(
+                200,
+                json={"active": True, "subject_id": "feishu:user_id:Other", "audience": AUDIENCE},
+            ),
             InvalidResponse,
             "browser_session_mismatch",
         ),
@@ -250,10 +271,12 @@ async def test_check_session_accepts_a_verified_context(sso: BrowserSSO, key, cl
     ],
 )
 @respx.mock
-def test_check_session_errors(sso: BrowserSSO, key, claims, response, category, code) -> None:
+def test_check_session_errors(
+    sso: BrowserSSO, browser_key, browser_claims, response, category, code
+) -> None:
     respx.post(SESSION_URL).mock(side_effect=[response])
     with pytest.raises(category) as exc_info:
-        sso.check_session(key.sign(claims(browser_sid="bsid-1")))
+        sso.check_session(browser_key.sign(browser_claims(browser_sid="bsid-1")))
     assert exc_info.value.code == code
 
 
@@ -286,7 +309,7 @@ def test_logout_failures_keep_credentials(sso: BrowserSSO, response, category) -
 
 
 @respx.mock
-async def test_async_variants(sso: BrowserSSO, token_response, key, claims) -> None:
+async def test_async_variants(sso: BrowserSSO, token_response, browser_key, browser_claims) -> None:
     respx.post(TOKEN_URL).mock(
         side_effect=[
             httpx.Response(200, json=token_response()),
@@ -296,30 +319,45 @@ async def test_async_variants(sso: BrowserSSO, token_response, key, claims) -> N
     )
     respx.post(SESSION_URL).mock(
         return_value=httpx.Response(
-            200, json={"active": True, "subject_id": "usr_1", "audience": AUDIENCE}
+            200, json={"active": True, "subject_id": "feishu:user_id:UserOne", "audience": AUDIENCE}
         )
     )
     logout = respx.post(LOGOUT_URL).mock(return_value=httpx.Response(200, json={"success": True}))
 
     session = await sso.exchange_code_async("code-1", "v" * 43)
-    refreshed = await sso.refresh_async(session.refresh_token, expected_subject_id="usr_1")
+    refreshed = await sso.refresh_async(
+        session.refresh_token, expected_subject_id="feishu:user_id:UserOne"
+    )
     assert refreshed.refresh_token == "rt-2"
     with pytest.raises(Retryable):
         await sso.refresh_async("rt-2")
-    assert (await sso.check_session_async(refreshed.access_token)).subject_id == "usr_1"
+    assert (
+        await sso.check_session_async(refreshed.access_token)
+    ).subject_id == "feishu:user_id:UserOne"
     await sso.logout_async(refreshed.access_token)
     assert logout.call_count == 1
 
 
 @respx.mock
-def test_backend_calls_use_api_base_url(config, key, token_response) -> None:
+def test_backend_calls_use_api_base_url(config, browser_key, token_response) -> None:
     client = BrowserClientConfig(
         client_id="web-example",
         redirect_uri="https://app.example.com/auth/callback",
         resource="https://app.example.com/",
         api_base_url="http://127.0.0.1:8080/",
     )
-    sso = BrowserSSO(config, client, AccessTokenVerifier(config, jwks={"keys": [key.jwk]}))
+    sso = BrowserSSO(
+        config,
+        client,
+        NativeAccessTokenVerifier(
+            config,
+            jwks={"keys": [browser_key.jwk]},
+            expected_feishu_tenant="tenant-test",
+            required_purpose="access",
+            allowed_channels=("feishu_oauth",),
+        ),
+        expected_feishu_tenant="tenant-test",
+    )
     route = respx.post("http://127.0.0.1:8080/api/oauth/token").mock(
         return_value=httpx.Response(200, json=token_response())
     )
@@ -329,16 +367,23 @@ def test_backend_calls_use_api_base_url(config, key, token_response) -> None:
 
 
 @respx.mock
-def test_shared_http_clients_are_used(config, browser_client, key, token_response) -> None:
+def test_shared_http_clients_are_used(config, browser_client, browser_key, token_response) -> None:
     respx.post(TOKEN_URL).mock(return_value=httpx.Response(200, json=token_response()))
     with httpx.Client() as client:
         sso = BrowserSSO(
             config,
             browser_client,
-            AccessTokenVerifier(config, jwks={"keys": [key.jwk]}),
+            NativeAccessTokenVerifier(
+                config,
+                jwks={"keys": [browser_key.jwk]},
+                expected_feishu_tenant="tenant-test",
+                required_purpose="access",
+                allowed_channels=("feishu_oauth",),
+            ),
+            expected_feishu_tenant="tenant-test",
             http_client=client,
         )
-        assert sso.exchange_code("code-1", "v" * 43).subject_id == "usr_1"
+        assert sso.exchange_code("code-1", "v" * 43).subject_id == "feishu:user_id:UserOne"
 
 
 def test_client_config_validation(config) -> None:
@@ -364,7 +409,16 @@ def test_client_config_validation(config) -> None:
     assert local.redirect_path == "/cb"
     other = LeapAuthConfig(issuer=ISSUER, audience="other")
     with pytest.raises(ValueError):
-        BrowserSSO(config, local, AccessTokenVerifier(other))
+        BrowserSSO(
+            config,
+            local,
+            NativeAccessTokenVerifier(
+                other,
+                expected_feishu_tenant="tenant-test",
+                required_purpose="access",
+                allowed_channels=("feishu_oauth",),
+            ),
+        )
 
 
 def test_error_serialization() -> None:

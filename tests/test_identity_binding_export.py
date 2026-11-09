@@ -18,7 +18,7 @@ def stream_response(status: int, body: bytes = b"", **kwargs: Any) -> httpx.Resp
     return httpx.Response(status, stream=httpx.ByteStream(body), **kwargs)
 
 
-def test_public_cx_module_and_six_exports() -> None:
+def test_recovery_module_stays_available_without_top_level_exports() -> None:
     import leap_oauth_sdk as sdk
     from leap_oauth_sdk import identity_binding_export as module
 
@@ -30,8 +30,8 @@ def test_public_cx_module_and_six_exports() -> None:
         "VerifiedExport",
         "verify_identity_binding_export",
     }
-    assert names <= set(sdk.__all__)
-    assert all(getattr(sdk, name) is getattr(module, name) for name in names)
+    assert names.isdisjoint(sdk.__all__)
+    assert all(not hasattr(sdk, name) and hasattr(module, name) for name in names)
 
 
 def vectors() -> list[dict[str, Any]]:
