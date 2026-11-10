@@ -1,342 +1,161 @@
 # leap-oauth-sdk
 
-Business-side SDK for services that accept access tokens issued by Leap Auth, an OAuth 2.1
-authorization server. It verifies tokens locally against the server's JWKS and reports every
-failure as one of four error categories, so each service handles retries, re-login and
-permission errors the same way.
+业务服务接入 Sakamoto 的 Python SDK。当前人员认证采用 **Feishu native v2**：SDK 验证目标 access token，返回规范人员身份；业务继续负责自己的数据、字段、动作和普通成员权限。
 
-Status: alpha. This release contains access token verification, the server side of browser
-sign-in (code exchange, refresh, online session check, logout), encrypted cookie sessions,
-`leap-sso.js` (the matching browser module), principal lookup for admin pickers and admin
-member rules.
+当前参考版本：**`0.6.0.dev1`，已发布的预发行版，Python 3.12+**。仓库文档汉化不改变版本、不创建 tag、不重新发布安装包。SDK 不读取环境变量、不内置业务域名；配置由业务原有配置层传入。
 
-## Install
+## 先选要接入的功能
+
+| 实际需要 | 使用内容 |
+| --- | --- |
+| 接受 Codex 等 Host 的 MCP 调用 | 原生验签器 + 业务自己的 metadata/路由/权限 |
+| 业务后台统一网页登录 | 按需增加 BrowserSSO 和本站会话 |
+| 后台选择人员 | 按需增加原生目录客户端 |
+| 识别中央最高管理员 | 当前 native 身份上的签名能力检查 |
+| 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
+| Java 后端参考实现 | [Java 接入与跨语言验收](docs/java-integration.md) |
+
+人员接入无需复制旧人员 Principal、别名、双收、自助绑定或一次性迁移工具。旧描述已移入 [历史归档](docs/archive/README.md)。
+
+<a id="install"></a>
+## 安装
 
 ```bash
-uv add leap-oauth-sdk
+uv add 'leap-oauth-sdk==0.6.0.dev1'
 ```
 
-Python 3.12 or newer.
+显式锁定当前参考版本；不带版本的安装可能选到其他稳定版。已有业务升级前应核对自身调用的公开 API 与人员合同，不能只改依赖号。
 
-## Recovery-only C-X export verification
+## SDK 具体省掉什么
 
-`verify_identity_binding_export` verifies a bounded, signed identity-binding export. It does
-not accept access tokens, fetch people, change grants or activate a migration.
+没有 SDK 时，维护者要用成熟密码学库组合并维护 JWKS 获取/缓存/轮换、算法与选钥策略、JWT 与 v2 字段校验、网络/认证/权限错误分类。网页场景还要实现 code 交换、refresh、当前 session 检查、退出和 Cookie；前端还要处理自动 SSO、深链接、并发与失败重试。
 
-```python
-from leap_oauth_sdk.identity_binding_export import (
-    IdentityBindingExportRejected, verify_identity_binding_export,
-)
+有 SDK 后，最小 Python MCP 服务传入登记配置、复用一个 verifier，每个请求调用一次 `verify`/`verify_async`，再执行自己的权限函数。网页功能复用现成组件，业务仍要接 HTTP 路由、选会话形式和提供本地授权。SDK 不负责注册应用、不代理业务数据库、不签发 Sakamoto 票，也不决定普通用户能看哪些业务数据。
 
-try:
-    export = verify_identity_binding_export(
-        jws,
-        issuer="https://auth.example.com",
-        request_subjects=["usr_one", "usr_two"],
-        jwks=trusted_public_jwks,
-    )
-except IdentityBindingExportRejected:
-    abort_import()
-else:
-    # Verify your pinned epoch/generation/chain and local authorization separately.
-    consume_verified_mapping(export.items)
-```
-
-Provide exactly one of `jwks` and `jwks_url`. A URL must be HTTP(S), with no credentials,
-query or fragment. Each call makes one GET with a five-second timeout, no redirects,
-cache or retry, and at most 64 KiB of raw UTF-8 JSON. JWS format and request errors cause
-no HTTP call. All verification failures use the same fixed rejection message.
-`VerifiedExport` and its items are immutable. C-X has no implicit freshness or permission
-meaning; the caller owns the pinned proof, file limits and activation decision.
-
-The six submodule exports are `EXPORT_TYP`, `EXPORT_VER`, `EXPORT_MAX_ITEMS`,
-`IdentityBindingExportRejected`, `VerifiedExport` and `verify_identity_binding_export`.
-Static JWKS selection matches AS commit `3b499cd`, including its selected-key-only private
-material check. It reuses the SDK's existing `jwt.PyJWK.from_dict` conversion primitive;
-it does not apply the token verifier's additional key-use filtering. Existing access token
-and browser verification are unchanged. The shared, producer-generated component vectors
-are in repository `testdata/identity_binding_export_vectors.json` and contain no private key.
-
-## Feishu native v2
-
-`NativeAccessTokenVerifier.is_platform_owner(identity)` reads the optional signed
-`sakamoto_platform_owner` capability from this resource's verified native identity.
-Call `verify` for the current request first; do not pass request JSON or retain a
-verified identity beyond the token lifetime. The helper checks issuer, audience,
-tenant, purpose, channel and the existing expiry leeway without making a network call.
-
-Sakamoto's global-owner authority supplies this capability for direct user access.
-Bot, OBO, actor-bearing and entitlement-probe identities cannot use it. Services
-can authorize their global Owner without maintaining Owner IDs; ordinary local
-member permissions remain independent. Removing an Owner takes effect as existing
-short access tokens expire and original refresh credentials renew normally.
-
-`is_platform_owner_probe(identity)` recognizes the separate signed
-`sakamoto_platform_owner_probe` capability only with an `entitlement_probe`
-verifier and an unnested OBO identity. It lets a target's installation probe
-recognize central eligibility without a local Owner list. It grants no business
-access or Owner role; keep it out of access checks and task snapshots. The
-original `is_platform_owner` helper and ordinary delegated access are unchanged.
-
-### Migration API retirement (0.6.0.dev1)
-
-Browser SSO accepts only `feishu_native_v2`; configure the existing tenant explicitly.
-`TransitionAccessTokenVerifier`, `TransitionIdentity`, `DualAccessTokenVerifier` and
-`SelfBindingResolver` are removed. Their old browser profiles are rejected at construction.
-Services must migrate their human request paths before upgrading this breaking 0.x minor.
-Existing pinned 0.5.x installations do not change when this version is published.
-
-`AccessTokenVerifier` and its v1 wire version remain available for service/bot callers.
-Mixed endpoints must reject human identities on that machine leg and use the native verifier
-for people. `select_native_profile` in `native` (also re-exported by `browser`) only selects
-a bounded header; the selected verifier still proves every signed identity claim.
-
-The recovery-only `MigrationIdentityMap` data type and C-X export verifier remain in their
-submodules until dependent recovery tools retire. They are absent from top-level exports;
-neither accepts a live identity nor grants access. A recovery review date does not prove
-that every signed credential has expired.
-
-### Strict native receiver
-
-The `leap_oauth_sdk.native` module accepts the final native contract. Its `ver` is
-`sakamoto_feishu_access_token.v2`, its header is `typ=at+jwt`, and `client_id`, `purpose`,
-`feishu_tenant` and an exact five-field `person` object are mandatory. Earlier pilot tokens
-with the same `ver` are rejected. Native verification never invokes the Principal v1 verifier.
+<a id="feishu-native-v2"></a>
+## 人员 v2：最小验签
 
 ```python
 from leap_oauth_sdk import LeapAuthConfig
-from leap_oauth_sdk.native import NativeAccessTokenVerifier, grant_matches
+from leap_oauth_sdk.native import NativeAccessTokenVerifier
 
 native = NativeAccessTokenVerifier(
-    LeapAuthConfig(issuer="https://auth.example.com", audience="example-service"),
-    expected_feishu_tenant="configured-tenant-key",
-    required_purpose="access",
-    allowed_channels=("feishu_oauth", "feishu_bot", "obo"),
-)
-identity = native.verify(bearer_token)  # verify_async is also available
-if grant_matches(stored_person_key, stored_union_fingerprint, identity):
-    ...  # apply this grant's local business permissions
-```
-
-Reuse one verifier per process for JWKS caching and rotation. Static JWKS can instead be
-passed to `verify_native_access_token(token, *, issuer, audience, jwks,
-expected_feishu_tenant, required_purpose, allowed_channels)`. The pure helper defaults to
-EdDSA/RS256; `NativeAccessTokenVerifier` uses `LeapAuthConfig.allowed_algorithms` (EdDSA by
-default). Native leeway is limited to 60 seconds. All signature and registered-claim
-checks remain enabled.
-
-`identity.authorization_key` is the exact `(issuer, person_key)` pair. Scope stored grants
-to the configured issuer before calling `grant_matches`; the helper compares person keys
-without trimming, case folding or normalization. Only the fixed `feishu:user_id:` prefix
-is removed, so a user ID may contain a colon. `identity.display.name` and `.email`, the
-`client_id`, and delegated actors are never grant subjects. A configured union fingerprint
-requires an exact non-null match; this check alone does not establish account-generation
-or employment lifecycle guarantees. `unknown` source status stays unknown; `inactive` is
-rejected.
-
-For browser SSO, select a single local profile explicitly:
-
-```python
-sso = BrowserSSO(
-    config, browser_client,
-    token_profile="feishu_native_v2",
-    expected_feishu_tenant="configured-tenant-key",
-)
-```
-
-`exchange_code`, `refresh` and `check_session` then use the native verifier, including their
-async variants. Browser identity must also match the registered client. Omitting `token_profile` selects native; the tenant is still mandatory. No response triggers
-a retry using another identity contract. PKCE, state, cookie encoding and `leap-sso.js` are unchanged.
-
-### Native directory and grant selection
-
-Use a backend-held `directory_reader` credential; never send it to the browser:
-
-```python
-from leap_oauth_sdk.native import DirectoryClient
-
-directory = DirectoryClient(
-    config,
-    lookup_token=directory_reader_credential,
-    bound_app_id="central-app-id",
-)
-person = directory.resolve(email="person@example.com")
-person = directory.resolve(union_id="native-union-id")
-person = directory.resolve(open_id="central-app-open-id")  # uses bound_app_id
-grant_person = directory.resolve_for_grant(person_key=person.person_key)
-stored_grant = grant_person.to_dict()  # only person_key and optional union_id
-```
-
-`resolve` accepts exactly one of `person_key`, `user_id`, `email`, `union_id`, `open_id`.
-An Open ID needs `app_id=` unless `bound_app_id` was supplied; conflicting App bindings
-are refused before a request. External-App Open IDs must first be converted by their own
-App. The client never retries a failed locator using a different locator. Email and union
-lookups are checked against the returned fresh profile; Open-ID checking remains on the
-server because that field is not returned.
-
-`search(q, limit=20)` returns `.items` and `.has_more`, and `batch(person_keys)` returns one
-typed result per distinct requested key in request order. Batch requires the final
-`results` contract, checks full coverage and rejects duplicate, extra or mismatched results;
-legacy `items/invalid_keys` are not a fallback. `resolve_for_grant` always performs a fresh
-resolve and rejects inactive users. Search profiles alone cannot create grants, and changing
-an email's owner never rewrites a previously selected key. Sync calls have matching `_async`
-methods. Upstream failures remain retryable; rejected reader credentials are configuration
-errors and do not start user login. No user access token, phone or employee-ID locator is
-supported.
-
-The shared contract file is `testdata/feishu_native_v2_vectors.json` in this repository and
-source distribution, or `leap_oauth_sdk/testdata/feishu_native_v2_vectors.json` in the wheel.
-It fixes a test clock and contains full headers/claims: consumers sign each vector with a
-local test key, apply any `signature=tampered` marker and check its `accept` result. It is
-the same file for signing-side, resource-side and non-Python contract tests.
-
-## Verify a machine access token
-
-Create one verifier per process and reuse it, so the JWKS cache is shared by all requests.
-
-```python
-from leap_oauth_sdk import AccessTokenVerifier, LeapAuthConfig, OAuthSDKError
-
-verifier = AccessTokenVerifier(
-    LeapAuthConfig(
-        issuer="https://auth.example.com",  # must equal the token's iss claim exactly
-        audience="example-service",         # this service's own audience
-    )
-)
-
-async def current_subject(bearer_token: str) -> str:
-    try:
-        context = await verifier.verify_async(bearer_token)
-    except OAuthSDKError as exc:
-        # exc.status is the suggested local HTTP status; exc.code is stable for logs.
-        raise HTTPException(status_code=exc.status, detail={"error": exc.code})
-    if context.principal_type not in {"service", "bot"}:
-        raise HTTPException(status_code=403, detail={"error": "machine_identity_required"})
-    return context.subject_id
-```
-
-`verify()` is the blocking variant. Both share the same cache.
-
-The SDK does not read environment variables and has no default hosts. Load settings in your
-own configuration layer and pass them to `LeapAuthConfig`.
-
-### Verify registered claims for an existing token contract
-
-Use `verify()` or `verify_async()` for the complete access-token contract above. Services
-that already accept a different metadata shape can instead use `verify_claims()` or
-`verify_claims_async()`. Both return `VerifiedTokenClaims(raw_claims=...)`, with original
-claim types and no invented identity fields.
-
-```python
-from leap_oauth_sdk import AccessTokenVerifier, LeapAuthConfig, RegisteredClaimsPolicy
-
-verifier = AccessTokenVerifier(
     LeapAuthConfig(
         issuer="https://auth.example.com",
-        audience="example-service",
-        allowed_algorithms=("EdDSA", "RS256"),
-        leeway_seconds=0,
-        jwks_refresh_cooldown_seconds=30,
-    )
+        audience="registered-audience",
+    ),
+    expected_feishu_tenant="registered-tenant",
+    required_purpose="access",
+    allowed_channels=("feishu_oauth",),
 )
-verified = verifier.verify_claims(
-    bearer_token,
-    policy=RegisteredClaimsPolicy.PYJWT_COMPATIBLE,
-)
-claims = verified.raw_claims
-# Apply the service's established version, purpose, status, revocation and authorization
-# rules before using these claims as an authenticated application identity.
+# 每个请求从 Authorization: Bearer 提取 token 后调用。
+async def authenticate(bearer_token: str):
+    return await native.verify_async(bearer_token)
+# 本地授权键：identity.authorization_key
+# 显示姓名：identity.display.name
 ```
 
-`RegisteredClaimsPolicy` has exactly two presets; arbitrary JWT options are not accepted:
+issuer、audience、tenant 和允许用途/来源必须取本业务实际登记值。只接 Codex direct OAuth 时不默认加入 Bot/OBO；业务确实支持代理时才扩展其接收策略。每个进程复用 verifier，共享 JWKS 缓存与刷新；不要每个请求新建对象或额外查询通讯录。
 
-| Rule | `STRICT` (default) | `PYJWT_COMPATIBLE` (explicit) |
-| --- | --- | --- |
-| Required registered claims | `exp`, `iat`, `nbf`, `iss`, `sub`, `aud`, `jti` | `exp`, `iat`, `sub`, `aud`; issuer validation also requires `iss` |
-| Audience | One exact string | A string or string array containing the configured audience |
-| Optional `nbf` / `jti` | Required | Validated when present |
-| Key selection | Signing key matching `kid` and explicit `alg` | PyJWT-style signing-key order and exact `kid`; missing JWK `alg` is inferred by PyJWT |
-| Additional size limits | 16 KiB token, 64 KiB JWKS | No additional token/JWKS byte cap |
-| First unknown-key refresh | Respects the interval since the last fetch | Immediate, then limited by `jwks_refresh_cooldown_seconds` |
+`verify()` 是同步方法，`verify_async()` 是异步方法；同步网络调用应放工作线程，不阻塞异步事件循环。也可用 `verify_native_access_token(token, *, issuer, audience, jwks, expected_feishu_tenant, required_purpose, allowed_channels)` 传入静态受信公钥验证。
 
-Both presets always verify the signature, algorithm allowlist, issuer, audience and token
-timestamps. The compatible preset preserves the registered-claim and public-key selection
-behavior used with PyJWT 2.10.1, including numeric-string timestamps and the first matching
-signing key. It never retries a failed signature with another key. Private key material is
-rejected, and keys declaring an encryption or other non-signature use are excluded in both
-presets. No preset disables verification or changes the configured issuer or audience.
+### 严格合同
 
-**Raw verified claims are not a complete application identity.** Neither raw-claims method
-validates application metadata such as `status`, `ver`, `purpose`, `source` or
-`principal_type`. Missing fields remain missing. The caller must enforce its own existing
-contract. The complete `verify()` and `verify_async()` methods always use `STRICT`, retain
-all metadata checks and return the unchanged `AccessTokenContext` type.
+- header 精确 `typ=at+jwt`，版本为 `sakamoto_feishu_access_token.v2`。
+- 验签、固定 issuer、当前单值 audience、整数时间/jti，以及 client_id、purpose、企业、source、person/sub 一致性全部检查。
+- person 恰好含 user_id、union_id、status、name、email；早期使用相同版本号但字段不完整的试点票仍拒绝。
+- token 上限 16 KiB，严格 JWKS 上限 64 KiB。原生 leeway 限 0—60 秒；算法为受信配置允许的 EdDSA/RS256，默认 EdDSA，不根据传入票自行扩展。
+- `identity.authorization_key` 是精确 `(issuer, person_key)`；`person_key=feishu:user_id:<user_id>`。仅移除完整固定前缀，user_id 可含冒号，不做 trim、大小写折叠或 Unicode 规范化。
+- 姓名、邮箱、client_id 和 actor 不作为授权主体。unknown 状态保留，inactive 拒绝；可选 union 指纹存在时要求精确非空匹配。
 
-All four methods share one JWKS cache and one in-flight fetch, including mixed sync/async
-callers. Size and key-selection checks apply on every use, so compatible cache entries do
-not bypass strict checks. A failed refresh invalidates previously cached keys and enters
-the configured failure cooldown. Empty, malformed or unusable JWKS produce an
-`InvalidResponse` infrastructure error; transport failures produce `Retryable`. A usable
-JWKS with no matching key produces `ReauthRequired`. Services can map infrastructure
-errors to their established availability response without treating them as invalid tokens.
-HTTP redirects are not followed. Call blocking methods from a worker thread rather than
-an asynchronous event-loop thread.
-
-Structurally broken entries in a mixed JWKS are infrastructure failures, rather than being
-skipped to accept a later key. Key-shape or construction errors that previously escaped as
-unhandled exceptions are reported as `InvalidResponse`.
-
-## Browser sign-in
-
-One browser client is registered per service and environment. The browser runs authorization
-code + PKCE with a top-level redirect; your backend exchanges the code. Tokens never appear in
-URLs. Two ways to hold credentials:
-
-- **bearer**: the page keeps the access and refresh token in `sessionStorage` and sends
-  `Authorization: Bearer`. Your API verifies with `check_session()`.
-- **cookie**: the backend keeps both tokens in an encrypted HttpOnly cookie and the page never
-  sees them. Use `CookieSessionManager`.
+如使用 grant helper，先限定存储 grant 的 issuer，再调用：
 
 ```python
-from leap_oauth_sdk import BrowserClientConfig, BrowserSSO, LeapAuthConfig, OAuthSDKError
+from leap_oauth_sdk.native import grant_matches
+
+# identity 已由本请求的 native verifier 验证。
+# if grant_matches(stored_person_key, stored_union_fingerprint, identity):
+#     apply_local_business_policy(identity)
+```
+
+这只判断人员键和可选指纹是否匹配，不替业务授予角色、检查账号代际或建立离职停权机制。
+
+### 最高管理员与安装资格
+
+完整验证当前直接用户 access 后，调用 `native.is_platform_owner(identity)` 判断 Sakamoto 签名的 `sakamoto_platform_owner` 能力。业务可据此使用中央最高管理员，无需复制 Owner ID 或新增目录查询凭据。调用前要为本请求验票，不长期缓存该身份或 Owner 布尔值；撤销受现有短票到期与正常刷新约束。
+
+Bot/OBO、带 actor 的身份和 probe 不能使用此 Owner 能力。`is_platform_owner_probe(identity)` 判断独立的 `sakamoto_platform_owner_probe`，只能由 `required_purpose="entitlement_probe"` verifier 在允许的非嵌套 OBO 探测路径使用。它只影响安装资格，不能授予业务访问或 Owner 角色。
+
+普通业务 access 与安装探测使用不同 verifier。受管 skill 的 `POST /api/skill-entitlements/check` 由业务实现并返回 JSON boolean `allowed`；SDK 负责身份验证，业务负责资格与每次 tool 的权限。
+
+<a id="native-directory-and-grant-selection"></a>
+## 按需接人员目录
+
+仅在后台需要搜索/选择人员时使用服务端目录查询凭据。基础 JWT 验证和最高管理员签名能力不需要目录凭据；优先复用既有适用配置，不为接 SDK 默认增加环境变量。
+
+```python
+from leap_oauth_sdk import LeapAuthConfig
+from leap_oauth_sdk.native import DirectoryClient
+
+config = LeapAuthConfig(issuer="https://auth.example.com", audience="registered-audience")
+# 凭据来自业务原有受保护配置；不能发送到浏览器。
+# directory = DirectoryClient(config, lookup_token=existing_reader_credential,
+#                             bound_app_id="central-app-id")
+# person = directory.resolve(email="person@example.com")
+# selected = directory.resolve_for_grant(person_key=person.person_key)
+# stored_grant = selected.to_dict()
+```
+
+`resolve` 恰好接受 person_key/user_id/email/union_id/open_id 中一个定位器。open_id 必须显式给 app_id 或配置 bound_app_id；冲突在请求前拒绝，外部 App 的 open_id 先由所属 App 转换。失败时不换定位器重试；邮箱/union 查询与 fresh profile 核对，open_id 的来源核对由服务端负责。
+
+- `search(q, limit=20)` 返回 items/has_more；组织资料未返回不代表人员不存在。
+- `batch(person_keys)` 按不同请求键顺序返回完整 typed results，拒绝缺项/多项/重复/不一致结果，不回退旧 items/invalid_keys 结构。
+- `resolve_for_grant` 总是 fresh resolve 并拒绝 inactive；单凭搜索结果不能建立授权，邮箱重用不重写已选键。
+- 同步方法有对应 `_async`。上游故障可重试；reader 凭据拒绝属于配置问题，不要求普通用户重新登录。
+- 不支持拿用户 access token 代替 reader，也不支持手机号或工号定位器。
+
+<a id="browser-sign-in"></a>
+## 按需接网页登录
+
+每个业务与环境使用自己的已登记 public client、精确 callback/resource。浏览器做 authorization code + PKCE S256，后端交换 code；浏览器凭据不出现在 URL。
+
+```python
+from leap_oauth_sdk import BrowserClientConfig, BrowserSSO, LeapAuthConfig
 
 sso = BrowserSSO(
-    LeapAuthConfig(issuer="https://auth.example.com", audience="example-service"),
+    LeapAuthConfig(issuer="https://auth.example.com", audience="registered-audience"),
     BrowserClientConfig(
-        client_id="web-example",
-        redirect_uri="https://app.example.com/auth/callback",  # exact registered callback
-        resource="https://app.example.com/",
+        client_id="registered-web-client",
+        redirect_uri="https://app.example.com/auth/callback",
+        resource="https://app.example.com/mcp/",
     ),
-    expected_feishu_tenant="configured-tenant-key",
+    token_profile="feishu_native_v2",
+    expected_feishu_tenant="registered-tenant",
 )
 ```
 
-Serve these routes under one base path (bearer mode shown). On `OAuthSDKError` every route
-responds with `exc.status`, `exc.headers` and the body `exc.to_dict()`:
+`0.6.0.dev1` 的浏览器 profile 仅为 feishu_native_v2，tenant 必填。旧人员 profile、transition/dual 与 SelfBinding 已退出，不因失败换一套身份合同重试。默认也选择 native；显式写出便于核对。
 
-| Route | Handler |
+| 本地路由示例 | 调用 |
 | --- | --- |
 | `GET {base}/config` | `sso.browser_config()` |
-| `POST {base}/exchange` `{code, code_verifier}` | `sso.exchange_code(...).to_browser_payload()` |
-| `POST {base}/refresh` `{refresh_token}` | `sso.refresh(...).to_browser_payload()` |
-| `POST {base}/logout` `{scope}` + Bearer | `sso.logout(token, scope)` |
+| `POST {base}/exchange`，code/code_verifier | `sso.exchange_code(...).to_browser_payload()` |
+| `POST {base}/refresh`，refresh_token | `sso.refresh(...).to_browser_payload()` |
+| `POST {base}/logout`，scope + Bearer | `sso.logout(token, scope)` |
 
-Protected API routes call `sso.check_session(bearer_token)` on every request and must not
-cache the result, so that signing out in one service takes effect everywhere on the next
-request; pass `verified=` when the same token was already verified locally. An already-ended
-sign-in counts as a successful logout.
+这些是业务自己提供的适配路由，不是 Sakamoto 端点地址。`check_session()` 用于每个受保护请求；同一 token 已本地验证时可传 verified 复用。在线状态不能跨请求缓存为永久放行；已结束的登录按幂等退出处理。每条路由将 OAuthSDKError 的 status、headers 和 to_dict() 转为响应。
 
-### Browser module
+### 浏览器模块
 
-`leap-sso.js` ships inside the package; `leap_oauth_sdk.static_dir()` returns its directory.
+`leap-sso.js` 随包提供，`leap_oauth_sdk.static_dir()` 返回目录。业务可选择 bearer（sessionStorage）或 cookie（后端加密 HttpOnly，页面不见 token）模式，沿原会话形式接入即可。
 
 ```html
 <script src="/static/leap-sso.js"></script>
-<script>
+<script type="module">
   const sso = LeapSSO.create({
     endpointBase: "/api/auth/browser",
-    credentialMode: "bearer",          // or "cookie"
-    storagePrefix: "example.admin",    // sessionStorage keys; storageKeys can keep old names
+    credentialMode: "bearer",
+    storagePrefix: "example.admin",
     defaultNext: "/admin",
     hooks: {
       onLoading: () => showSpinner(),
@@ -344,152 +163,94 @@ sign-in counts as a successful logout.
       onForbidden: () => showNoAccess(),
     },
   });
-  const state = await sso.boot();      // "ready" | "redirecting" | "login" | "forbidden" | "disabled"
+  const state = await sso.boot();
   if (state === "ready") render(await (await sso.fetch("/api/me")).json());
   signInButton.onclick = () => sso.login();
   signOutButton.onclick = () => sso.logout().catch(showRetry);
 </script>
 ```
 
-- `boot()` finishes a callback, restores the deep link, or starts one automatic sign-in that
-  only reuses an existing sign-in. Every page load makes at most one automatic attempt; a
-  failed callback shows sign-in instead of looping.
-- `fetch()` adds the bearer token and refreshes 60 seconds before expiry, one refresh at a time.
-  A 401 drops local credentials and makes the one automatic attempt; 403 and other statuses
-  are returned to you untouched. A late 401 for an older bearer token keeps any newer session:
-  `GET`, `HEAD` and `OPTIONS` may retry once; other methods return the original readable 401
-  without replaying the request. A safe retry also keeps the newer session if its retry limit
-  is reached. The method of a `Request` object is respected.
-- `refresh()` explicitly renews the stored bearer pair even before access-token expiry,
-  sharing the same in-flight rotation with other callers. It sends only the existing
-  refresh credential to the configured backend. Temporary failures retain the pair;
-  rejected refresh credentials follow the existing sign-in recovery policy. Cookie mode
-  and calls during logout reject this operation with `bearer_refresh_required`.
-  It does not replay a business request or change the default `fetch()` 401 policy.
-- A duplicated tab copies `sessionStorage` and with it a refresh token the other tab may
-  already have spent. The server then answers `refresh_rotation_in_progress`; the module drops
-  the copy and signs in again through SSO instead of replaying it. In cookie mode the same
-  answer comes from two replicas refreshing at once, so safe methods are retried briefly.
-  `POST`, `PUT`, `PATCH`, `DELETE` and other non-safe methods return the original 503 response.
-  Business writes are never automatically replayed; the application decides whether and how
-  to ask the user to retry.
-- `logout()` sends `scope=browser`, which ends the sign-in for every service in this browser.
-  Credentials are cleared only when the backend confirms; the next page load shows sign-in once.
-- Messages default to Chinese; pass `messages` to override.
+- boot() 处理 callback、恢复深链接或复用已有中央登录；每次页面加载至多一次自动尝试，失败后显示入口，避免循环。
+- fetch() 注入 bearer 或使用 Cookie；受控重试仅覆盖 GET/HEAD/OPTIONS，不自动重放业务写请求。
+- 显式 `sso.refresh()` 仅 bearer 模式支持，复用同一轮换 promise；Cookie 或退出中拒绝，临时故障保留凭据。
+- storageKeys 可保留原存储名，onLoading/onLogin/onForbidden 等 hook 由业务提供；前端成功状态不替代 API 授权。
 
-### Cookie sessions
+重复标签页复制已消费的refresh时，bearer模块对refresh_rotation_in_progress丢弃该副本并经已有中央SSO恢复；Cookie模式的并发冲突短暂重试安全读取，非安全方法返回原503。不能把这种模式内恢复说成用户授权已撤销，也不能自动重放业务写入。
+
+### Cookie
+
+使用 `CookieCipher`/`CookieSessionManager` 管理加密 HttpOnly 会话和原 Cookie 迁入。密钥由业务原安全配置管理，需设置 Secure、SameSite、路径和写接口 Origin/CSRF 保护。SDK 的 single-flight 只在当前进程内共享，不能替代多进程/多副本与服务器端刷新事务。
 
 ```python
 from leap_oauth_sdk import CookieCipher, CookieSessionManager
 
-cookies = CookieSessionManager(sso, CookieCipher(secret))  # secret: 32+ characters
-
-# callback:    value = cookies.issue(sso.exchange_code(code, verifier), extra={"csrf": csrf})
-# per request:
-result = cookies.resolve(request.cookies.get("example_session"))
-if result.cookie is not None:  # refreshed or migrated: write it back
-    response.set_cookie(
-        "example_session", result.cookie, max_age=cookies.max_age(result.session),
-        httponly=True, secure=True, samesite="lax",
-    )
-# logout:      cookies.logout(value), then delete the cookie
+# secret 为业务原有安全配置中的至少32字符密钥。
+# cookies = CookieSessionManager(sso, CookieCipher(secret))
+# result = cookies.resolve(request.cookies.get("example_session"))
+# 刷新或迁入后，若 result.cookie 不为空，需设置回响应的安全Cookie。
+# cookies.logout(value) 成功后再删除Cookie。
 ```
 
-`resolve()` refreshes shortly before expiry and checks the sign-in online. Requests carrying
-the same old cookie share one refresh within the process, and the result is reused for ten
-seconds so a late request never replays the spent refresh token. `CookieCipher` accepts
-`previous_secrets` for rotation and a `context` string; `legacy_loader` lets a service read its
-old cookie format once and rewrite it.
+resolve() 在短票将过期时续期并在线检查会话。同一旧Cookie在当前进程内复用一次刷新及10秒结果；previous_secrets支持密钥轮换，context隔离不同用途，legacy_loader只用于已有旧Cookie的一次迁入。
 
-## Principal lookup
+Cookie 方法和浏览器同步方法均有对应异步能力；接口参数以源码公开签名为准。不要在旧 session 未验证时仅改 subject 或重建另一套登录。临时超时、5xx/429或一般temporarily_unavailable保留原凭据；刷新冲突按上述会话模式处理，真正撤销/过期才正常重新授权。本地 403 不循环登录。
 
-Admin pages pick people through the authorization server instead of typing subject ids.
-`PrincipalDirectory` uses a service lookup credential, never the admin's own token.
+<a id="verify-a-machine-access-token"></a>
+## 已有机器调用
+
+`AccessTokenVerifier` 的 v1 wire 合同保留给受信 service/bot 调用。混合入口必须明确拒绝机器分支中的 human，人员走 NativeAccessTokenVerifier；不得把机器验证器作为人员验证失败后的兜底。
 
 ```python
-from leap_oauth_sdk import PrincipalCandidate, PrincipalDirectory
+from leap_oauth_sdk import AccessTokenVerifier, LeapAuthConfig
 
-directory = PrincipalDirectory(config, lookup_token=lookup_token)
-
-result = directory.search("ann")           # principals plus directory users; < 2 chars → empty
-rows = [c.to_dict() for c in result.candidates]   # send to the page; the page posts one back
-picked = PrincipalCandidate.from_dict(posted)     # untrusted: only ids are kept
-accepted = directory.canonicalize([picked, "usr_existing"])
-```
-
-- `canonicalize()` binds directory users to principals, follows aliases to the canonical
-  subject and requires active principals of `allowed_principal_types` (default `human`). It is
-  all or nothing: any rejected pick raises `PrincipalSelectionError` (422) whose `rejected`
-  maps each pick to a reason, and nothing is accepted.
-- `validate()` returns status and profile per subject in batches of 100, for listing.
-- A rejected lookup credential is reported as `InvalidResponse`, not `ReauthRequired`: it is a
-  configuration problem, and the admin must not be sent to sign in again.
-- `api_base_url` points lookups at an internal address of the authorization server.
-
-## Admin members
-
-`MemberService` applies the same rules in every service; storage stays in the service.
-
-```python
-from leap_oauth_sdk import JsonFileMemberStore, MemberPolicy, MemberService
-
-members = MemberService(
-    MemberPolicy(owners=frozenset({owner_subject})),  # owners come only from configuration
-    JsonFileMemberStore("/data/admins.json"),          # or your own MemberStore
-    directory,                                         # None: list and remove only
+machine = AccessTokenVerifier(
+    LeapAuthConfig(issuer="https://auth.example.com", audience="registered-machine-audience")
 )
-
-members.role_for(subject)                  # "owner" | "member" | None, read on every call
-snapshot = members.list()                  # profiles from validate(); degrades when it fails
-version = members.add(actor, [picked], expected_version=snapshot.version)
-members.remove(actor, subject, expected_version=version)
+# context = await machine.verify_async(bearer_token)
+# if context.principal_type not in {"service", "bot"}:
+#     reject_request()
 ```
 
-- Only owners add or remove members, owners cannot be removed, and owners in a selection are
-  ignored. Every write carries the version the admin saw; a concurrent change raises
-  `MemberError` `member_version_conflict` (409) instead of overwriting.
-- `MemberStore` has two methods, `load()` and `apply(change, expected_version=)`; `apply` must
-  persist the change and its `MemberChange` audit record atomically. `JsonFileMemberStore` is a
-  reference implementation for a single replica on a persistent volume.
-- `MemberError` has the same `to_dict()` shape as the SDK errors. Messages are English; map
-  `code` to your own wording.
+需要维护已有不同 metadata 形状的机器合同时，可显式使用 verify_claims()/verify_claims_async() 和 `RegisteredClaimsPolicy`。原始已验签 claims 仍不是完整业务身份，调用方必须继续验证其版本、状态、purpose/source、撤销和授权。纯人员新接入不需要这些底层适配入口。
 
-## Verification rules
+| 规则 | STRICT，默认 | PYJWT_COMPATIBLE，显式既有合同 |
+| --- | --- | --- |
+| 必填 registered claims | exp/iat/nbf/iss/sub/aud/jti | exp/iat/sub/aud，issuer 校验仍要求 iss |
+| audience | 单个精确字符串 | 字符串或含目标的数组 |
+| 额外边界 | token 16 KiB、JWKS 64 KiB | 不另加该字节上限 |
+| 未知 key | 遵守 fetch cooldown | 首次立即刷新，后续受 cooldown 限制 |
 
-- Signature algorithm must be in `allowed_algorithms` (default `EdDSA` only); the token must
-  carry a `kid` that exists in the JWKS.
-- Registered claims `exp`, `iat`, `nbf`, `iss`, `sub`, `aud`, `jti` are required; `aud` must be a
-  single string equal to `audience`; `iss` must equal `issuer`.
-- `ver` must equal `token_version`; `status` must be `active`; `source.channel` must be present;
-  `purpose` must be in `allowed_purposes` (a token without `purpose` counts as `access`).
-- The JWKS is cached for `jwks_cache_seconds` (300). An unknown `kid` forces at most one refetch
-  per `jwks_refresh_cooldown_seconds` (10). A failed or malformed fetch is never cached, never
-  falls back to expired keys and is not retried within the same cooldown. Redirects are not
-  followed.
+两者始终验证签名、算法、issuer、audience 和时间，不接受任意 JWT options。原生人员 verifier 使用严格合同，不能改用兼容 preset 放宽人员检查。缓存键的形状/用途/私钥材料每次仍校验，失败不换 key 硬试；坏/空 JWKS 属基础设施错误，存在可用公钥但无匹配 key 属凭据错误。同步/异步共享 cache 与在途 fetch，不跟随 HTTP 重定向。
 
-Business authorization (roles, resources, fields, actions) stays in your service. A verified
-token only proves who the caller is.
+<a id="error-categories"></a>
+## 错误分类
 
-## Error categories
-
-| Exception | Status | Meaning | What to do |
+| 异常 | 建议状态 | 含义 | 业务处理 |
 | --- | --- | --- | --- |
-| `Retryable` | 503 | Authorization server or JWKS unavailable, timeout, 5xx or 429, `temporarily_unavailable` (including `refresh_rotation_in_progress`) | Keep credentials, retry later |
-| `ReauthRequired` | 401 | Token invalid, expired, revoked or unknown key; upstream 401 or `invalid_grant`; sign-in no longer active | Clear credentials, sign in again |
-| `Forbidden` | 403 | Principal inactive, token purpose not accepted, upstream 403 | Show a permission error, do not re-login |
-| `InvalidResponse` | 502 | Malformed upstream response, redirect, `invalid_client`, token not bound to a browser sign-in | Alert; do not loop sign-in |
+| Retryable | 503 | 网络、JWKS、5xx/429、暂时不可用或可重试刷新冲突 | 保留凭据，稍后重试 |
+| ReauthRequired | 401 | 票无效/过期、撤销、未知 key、根失效或 invalid_grant | 按正常流程重新认证 |
+| Forbidden | 403 | 人员 inactive、purpose 不接受或上游拒绝 | 显示无权，不循环登录 |
+| InvalidResponse | 502 | 上游坏结构、重定向、invalid_client、浏览器绑定不符 | 修配置/告警，不循环登录 |
 
-All four inherit from `OAuthSDKError` and expose `code`, `message`, `status` and `retryable`;
-`to_dict()` and `headers` (`Retry-After` when retryable) build your error response. Messages
-never include tokens or upstream response bodies.
+均继承 OAuthSDKError，公开 code/message/status/retryable；to_dict() 和 headers（含适用 Retry-After）用于构造本地响应。错误消息不包含 token 或上游原始正文，业务日志也不能加入这些秘密。
 
-## Development
+## Java 与共同验收
+
+Java 端参考 [Java 接入说明](docs/java-integration.md)，用成熟 JWT/JWKS 库实现所需部分。共享 [原生向量](testdata/feishu_native_v2_vectors.json)固定测试时钟并给出完整 header/claims、user_id 和 grant 结果；源码分发包含同一文件，wheel 内位于 leap_oauth_sdk/testdata/。
+
+逐例用本地测试密钥签发 JWT，按 signature=tampered 标记破坏签名并核对 accept。不要只验证 JSON 解析；再补 JWKS 轮换/失败、OAuth、MCP challenge、本地权限和真实业务入口联调。SDK 自身测试成功不证明任何业务已发布或全部用户已覆盖。
+
+<a id="development"></a>
+## 开发与验证
 
 ```bash
 uv sync --extra dev
-bash scripts/check.sh   # also runs the browser module tests (Node 20+)
+bash scripts/check.sh
 ```
 
-## License
+check.sh 同时运行 Python 和浏览器模块测试（Node 20+）。文档修改不要求 Docker 构建、版本号升级、打 tag 或 PyPI 发布。现有机器接口、纯恢复解析和旧版本说明分别保留在 [归档索引](docs/archive/README.md)，不能用历史迁移步骤作为当前登录实现。
 
-MIT
+<a id="license"></a>
+## 许可证
+
+MIT。原 LICENSE 法律文本保留原文。
