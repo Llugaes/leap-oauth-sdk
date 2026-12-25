@@ -1,14 +1,15 @@
 # leap-oauth-sdk
 
-业务服务接入 Sakamoto 的 Python SDK。当前人员认证采用 **Feishu native v2**：SDK 验证目标 access token，返回规范人员身份；业务继续负责自己的数据、字段、动作和普通成员权限。
+业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 入口读取受信网关注入的员工身份。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前参考版本：**`0.6.0.dev1`，已发布的预发行版，Python 3.12+**。仓库文档汉化不改变版本、不创建 tag、不重新发布安装包。SDK 不读取环境变量、不内置业务域名；配置由业务原有配置层传入。
+当前源码版本为 **`0.6.0.dev2`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
 | 实际需要 | 使用内容 |
 | --- | --- |
-| 接受 Codex 等 Host 的 MCP 调用 | 原生验签器 + 业务自己的 metadata/路由/权限 |
+| 已通过 Keystone 网关保护的 Web 或 MCP 员工入口 | [KeystoneAuth](#keystone)，按请求读取员工账号 |
+| 业务自行验证 Sakamoto 的 MCP 调用 | 原生验签器 + 业务自己的 metadata/路由/权限 |
 | 业务后台统一网页登录 | 按需增加 BrowserSSO 和本站会话 |
 | 后台选择人员 | 按需增加原生目录客户端 |
 | 识别中央最高管理员 | 当前 native 身份上的签名能力检查 |
@@ -20,13 +21,58 @@
 <a id="install"></a>
 ## 安装
 
+在仓库根目录运行 `uv build`。试用带 Keystone 支持的本地构建时，在业务项目中安装生成的 wheel。
+
+```bash
+uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev2-py3-none-any.whl
+```
+
+已发布的 Sakamoto 参考版本可显式锁定。
+
 ```bash
 uv add 'leap-oauth-sdk==0.6.0.dev1'
 ```
 
-显式锁定当前参考版本；不带版本的安装可能选到其他稳定版。已有业务升级前应核对自身调用的公开 API 与人员合同，不能只改依赖号。
+从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
 
-## SDK 具体省掉什么
+<a id="keystone"></a>
+## Keystone 网关接入
+
+受保护的后端只允许可信网关或 Sidecar 访问。网关必须清除或覆盖外部传入的身份头，并负责登录、验票、应用准入和 MCP OAuth 发现。SDK 在本地检查 App ID 和身份头。请求来源的可信性依赖部署隔离。
+
+### 在 Web 的当前用户依赖中读取身份
+
+```python
+from leap_oauth_sdk.keystone import KeystoneAuth, KeystoneUser
+
+auth = KeystoneAuth(app_id="example-app")
+
+def current_user(request) -> KeystoneUser:
+    return auth.require_user(request.scope["headers"])
+```
+
+传入 ASGI 原始字节头对，保留同名头以便检查重复。同步调用无需网络。业务可以沿用现有 `OAuthSDKError` 处理器。返回的只读对象提供 `app_id`、`username`，以及可选的 `display_name`、`avatar`。以精确账号查本地授权，角色和 Owner 由业务维护。
+
+### 包装 ASGI 或 MCP 的 HTTP 子应用
+
+```python
+from leap_oauth_sdk.keystone import KeystoneAuth
+
+def protect_mcp(http_app):
+    return KeystoneAuth(app_id="example-app").protect(http_app)
+```
+
+把返回值挂载到网关保护的路径。每次 HTTP 请求通过检查后，从 `request.state.keystone_user` 或 `scope["state"]["keystone_user"]` 取身份。在 MCP 的统一工具上下文中复用该对象。包装器透传 lifespan 和 HTTP 流式响应，拒绝 WebSocket。按部署或路由明确选择认证方式，保留原 Sakamoto 路由上的验票器和发现地址。Keystone 路由上的旧 Cookie、Bearer 和 `X-Access-User` 均不能替代员工身份头。
+
+| 输入 | 处理 |
+| --- | --- |
+| `X-Keystone-App` | 与构造时传入的 App ID 精确匹配 |
+| `X-Keystone-User` | 最多 16 KiB，无填充 Base64URL 编码的 UTF-8 JSON 对象。必填 `username`，保留大小写，拒绝首尾空白、控制字符及重复 JSON 键 |
+| `X-Access-Principal` | 员工入口接受省略、`user` 或 `human`。其他类型或携带 `X-Keystone-Agent-Id` 的请求拒绝进入 |
+
+缺少员工凭据返回 401，应用不匹配或非员工身份返回 403，重复、冲突或损坏的网关身份头返回 502。ASGI 包装器使用 `OAuthSDKError.to_dict()` 的 JSON 结构返回错误，401 携带 `WWW-Authenticate: Bearer`。MCP 对外的资源元数据和认证挑战由网关提供。下游业务的异常交给业务自身处理。
+
+## Sakamoto 接入
 
 没有 SDK 时，维护者要用成熟密码学库组合并维护 JWKS 获取/缓存/轮换、算法与选钥策略、JWT 与 v2 字段校验、网络/认证/权限错误分类。网页场景还要实现 code 交换、refresh、当前 session 检查、退出和 Cookie；前端还要处理自动 SSO、深链接、并发与失败重试。
 

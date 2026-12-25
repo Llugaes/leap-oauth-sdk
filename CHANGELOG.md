@@ -1,5 +1,10 @@
 # 版本记录
 
+## 0.6.0.dev2
+
+- 新增独立的 `leap_oauth_sdk.keystone`，提供受信网关员工身份解析和 ASGI HTTP 包装器。
+- 可按路由选择 Keystone 或原 Sakamoto 入口。沿用原有异常类型和运行依赖，两个入口各自校验凭据。
+
 ## 0.6.0.dev1（已发布预发行版）
 
 - 人员接入收拢为Feishu native v2，移除旧人员browser/transition/self-binding公开API；网页tenant仍需明确配置。

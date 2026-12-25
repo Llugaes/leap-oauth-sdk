@@ -1,4 +1,4 @@
-"""Business-side SDK for services that accept Leap Auth OAuth access tokens."""
+"""Business-side SDK for Sakamoto OAuth and Keystone gateway identity."""
 
 from pathlib import Path
 
@@ -44,7 +44,7 @@ from .tokens import (
     VerifiedTokenClaims,
 )
 
-__version__ = "0.6.0.dev1"
+__version__ = "0.6.0.dev2"
 
 
 def static_dir() -> Path:
