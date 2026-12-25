@@ -17,7 +17,10 @@ from .cookie_session import (
     CookieSession,
     CookieSessionManager,
 )
+from .directory import Candidate, GrantTarget, LookupResult, SearchPage
+from .employee import EmployeeProvider, User, VerifiedEmployee
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .facade import Auth, EmployeeActor, EmployeeDirectory
 from .members import (
     JsonFileMemberStore,
     Member,
@@ -37,6 +40,7 @@ from .principals import (
     PrincipalSelectionError,
     PrincipalStatus,
 )
+from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider
 from .tokens import (
     AccessTokenContext,
     AccessTokenVerifier,
@@ -44,7 +48,7 @@ from .tokens import (
     VerifiedTokenClaims,
 )
 
-__version__ = "0.6.0.dev2"
+__version__ = "0.6.0.dev3"
 
 
 def static_dir() -> Path:
@@ -57,19 +61,28 @@ __all__ = [
     "ROTATION_IN_PROGRESS",
     "AccessTokenContext",
     "AccessTokenVerifier",
+    "Auth",
     "AuthorizationRequest",
     "BrowserClientConfig",
+    "BrowserCookie",
     "BrowserSSO",
     "BrowserSession",
+    "Candidate",
     "CookieCipher",
     "CookieResolution",
     "CookieSession",
     "CookieSessionManager",
+    "EmployeeActor",
+    "EmployeeDirectory",
+    "EmployeeProvider",
     "Forbidden",
+    "GrantTarget",
     "InvalidResponse",
     "JsonFileMemberStore",
+    "KeystoneProvider",
     "LeapAuthConfig",
     "LogoutScope",
+    "LookupResult",
     "Member",
     "MemberChange",
     "MemberError",
@@ -86,7 +99,11 @@ __all__ = [
     "ReauthRequired",
     "RegisteredClaimsPolicy",
     "Retryable",
+    "SakamotoProvider",
+    "SearchPage",
     "StoredMembers",
+    "User",
+    "VerifiedEmployee",
     "VerifiedTokenClaims",
     "__version__",
     "classify_response",

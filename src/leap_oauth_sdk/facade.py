@@ -1,0 +1,230 @@
+"""One deployment-defined employee entry, bound to the lifetime of each HTTP request."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from .directory import GrantTarget, LookupResult, SearchPage
+from .employee import EmployeeProvider, Request, User, validate_key
+from .errors import Forbidden, InvalidResponse, ReauthRequired
+from .keystone.middleware import ASGIApp
+
+
+class EmployeeDirectory(Protocol):
+    @property
+    def authority(self) -> str: ...
+
+    async def search(self, *, query: str, limit: int = 20) -> SearchPage: ...
+
+    async def lookup_many(self, *, accounts: Sequence[str]) -> tuple[LookupResult, ...]: ...
+
+    async def resolve_for_grant(self, *, account: str) -> GrantTarget: ...
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class EmployeeActor:
+    """Live request proof. Keep only the user data for audit or subsequent requests."""
+
+    user: User
+    binding: str | None = field(repr=False)
+    _expires_at: int | None = field(repr=False)
+    _owner_check: Callable[[], bool] | None = field(repr=False)
+
+    def is_current(self) -> bool:
+        state = _current.get()
+        expiry = self._expires_at
+        return (
+            state is not None
+            and not state.ended
+            and state.actor is self
+            and (expiry is None or time.time() < expiry)
+        )
+
+    def has_platform_owner(self) -> bool:
+        check = self._owner_check
+        return self.is_current() and check is not None and check() is True
+
+    def require_current(self) -> None:
+        if not self.is_current():
+            raise ReauthRequired("employee_not_current", "Employee proof missing or expired")
+
+
+@dataclass(slots=True)
+class _Scope:
+    auth: Auth
+    scope: Mapping[str, Any] = field(repr=False)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    actor: EmployeeActor | None = None
+    set_cookie: bytes | None = field(default=None, repr=False)
+    started: bool = False
+    ended: bool = False
+
+    def require_open(self) -> None:
+        if self.started or self.ended:
+            raise Forbidden("employee_response_started", "Authenticate before sending headers")
+
+    def close(self) -> None:
+        # Child tasks inherit the same object. A ContextVar reset alone would leave it live.
+        self.ended = True
+        self.scope = {}
+        self.set_cookie = None
+        self.actor = None
+
+
+_current: ContextVar[_Scope | None] = ContextVar("leap_employee", default=None)
+
+
+def _with_refresh(message: MutableMapping[str, Any], cookie: bytes) -> MutableMapping[str, Any]:
+    # Explicit logout or a replacement login must win over refresh.
+    headers: list[tuple[bytes, bytes]] = list(message.get("headers", ()))
+    prefix = cookie.partition(b"=")[0] + b"="
+    for key, value in headers:
+        if key.lower() == b"set-cookie" and value.lstrip().startswith(prefix):
+            return message
+    headers.append((b"set-cookie", cookie))
+    return {**message, "headers": headers}
+
+
+class Auth:
+    """Bind exactly one provider at startup. Install middleware once per ASGI application."""
+
+    def __init__(self, provider: EmployeeProvider) -> None:
+        directory: EmployeeDirectory | None = getattr(provider, "directory", None)
+        validate_key(provider.authority)
+        if directory is not None and provider.authority != directory.authority:
+            raise ValueError("Directory and employee authority must match")
+        self._provider = provider
+        self._authority = provider.authority
+        self.directory = Directory(self, directory)
+
+    @contextmanager
+    def _bind(self, scope: Mapping[str, Any]) -> Generator[_Scope]:
+        state = _Scope(self, scope)
+        token = _current.set(state)
+        try:
+            yield state
+        finally:
+            state.close()
+            _current.reset(token)
+
+    def middleware(self, app: ASGIApp) -> ASGIApp:
+        """Bind the HTTP lifetime. Routes opt into authentication with require_user."""
+
+        async def wrapped(scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await app(scope, receive, send)
+                return
+
+            with self._bind(scope) as state:
+
+                async def read() -> MutableMapping[str, Any]:
+                    message: MutableMapping[str, Any] = await receive()
+                    if message["type"] == "http.disconnect":
+                        state.close()
+                    return message
+
+                async def respond(message: MutableMapping[str, Any]) -> None:
+                    if message["type"] == "http.response.start":
+                        cookie = state.set_cookie
+                        state.started = True
+                        state.set_cookie = None
+                        if cookie is not None:
+                            message = _with_refresh(message, cookie)
+                    elif message["type"] == "http.response.body" and not message.get("more_body"):
+                        state.close()
+                    try:
+                        await send(message)
+                    except OSError:
+                        state.close()
+                        raise
+
+                await app(scope, read, respond)
+
+        return wrapped
+
+    def _state(self, request: Request) -> _Scope:
+        state = _current.get()
+        if (
+            state is None
+            or state.ended
+            or state.auth is not self
+            or state.scope is not request.scope
+        ):
+            raise Forbidden(
+                "employee_scope_required", "Expected the current HTTP request and entry"
+            )
+        return state
+
+    async def require_user(self, request: Request) -> User:
+        """Authenticate on first use, and reuse only within the same live request."""
+        state = self._state(request)
+        async with state.lock:
+            self._state(request)
+            if state.actor is None:
+                state.require_open()
+                proof = await self._provider.authenticate(request)
+                state.require_open()
+                if proof.user.authority != self._authority:
+                    raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
+                state.actor = EmployeeActor(
+                    proof.user, proof.binding, proof.expires_at, proof.owner_check
+                )
+                state.set_cookie = proof.set_cookie
+            return self.current_actor(request).user
+
+    def current_actor(self, request: Request) -> EmployeeActor:
+        """For synchronous dependencies and the final check before an application write."""
+        actor = self._state(request).actor
+        if actor is None:
+            raise ReauthRequired("employee_required", "Authenticate this request first")
+        actor.require_current()
+        return actor
+
+
+class Directory:
+    """Request-bound directory operations. The application still authorizes access."""
+
+    def __init__(self, auth: Auth, client: EmployeeDirectory | None) -> None:
+        self._auth = auth
+        self._client = client
+
+    def require(self, *operations: str) -> None:
+        for name in operations:
+            if name not in {"search", "lookup_many", "resolve_for_grant"} or not callable(
+                getattr(self._client, name, None)
+            ):
+                raise ValueError(f"Missing employee directory capability: {name}")
+
+    def _reader(self, request: Request, operation: str) -> tuple[EmployeeActor, EmployeeDirectory]:
+        actor = self._auth.current_actor(request)
+        if self._client is None or not callable(getattr(self._client, operation, None)):
+            raise Forbidden("directory_unavailable", "Employee directory is not configured")
+        return actor, self._client
+
+    async def search(self, request: Request, *, query: str, limit: int = 20) -> SearchPage:
+        actor, reader = self._reader(request, "search")
+        page = await reader.search(query=query, limit=limit)
+        actor.require_current()
+        return page
+
+    async def lookup_many(
+        self, request: Request, *, accounts: Sequence[str]
+    ) -> tuple[LookupResult, ...]:
+        actor, reader = self._reader(request, "lookup_many")
+        rows = await reader.lookup_many(accounts=accounts)
+        actor.require_current()
+        return rows
+
+    async def resolve_for_grant(self, request: Request, *, account: str) -> GrantTarget:
+        actor, reader = self._reader(request, "resolve_for_grant")
+        target = await reader.resolve_for_grant(account=account)
+        actor.require_current()
+        if target.authority != actor.user.authority or target.account != account:
+            raise InvalidResponse("grant_target_mismatch", "Unexpected grant target")
+        return target

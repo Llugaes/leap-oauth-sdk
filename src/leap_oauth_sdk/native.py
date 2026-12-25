@@ -507,6 +507,11 @@ class DirectoryClient:
         self._http = http_client
         self._async_http = async_http_client
 
+    @property
+    def config(self) -> LeapAuthConfig:
+        """Resource and issuer this server-side reader was configured for."""
+        return self._config
+
     def resolve(
         self,
         *,

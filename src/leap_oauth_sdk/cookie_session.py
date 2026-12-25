@@ -141,6 +141,11 @@ class CookieSessionManager:
         self._flights: dict[str, tuple[float, Future[BrowserSession]]] = {}
         self._async_flights: dict[str, tuple[float, asyncio.Future[BrowserSession]]] = {}
 
+    @property
+    def sso(self) -> BrowserSSO:
+        """The registered browser client that checks these sessions."""
+        return self._sso
+
     # -- encoding ------------------------------------------------------------------------
 
     def encode(self, session: CookieSession) -> str:

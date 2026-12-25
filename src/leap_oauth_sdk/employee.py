@@ -1,0 +1,51 @@
+"""Provider-neutral employee identity and the trusted adapter contract."""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+
+class Request(Protocol):
+    """Compatible with an ASGI framework request, including Starlette's Request."""
+
+    @property
+    def scope(self) -> Mapping[str, Any]: ...
+
+
+def validate_key(value: object, name: str = "identity key") -> str:
+    if not isinstance(value, str) or not value or value.strip() != value or not value.isprintable():
+        raise ValueError(f"Expected a nonempty, exact {name}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class User:
+    """Display and account data. Never use an instance as proof of a login."""
+
+    authority: str
+    account: str
+    display_name: str | None = None
+    email: str | None = None
+    avatar: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_key(self.authority)
+        validate_key(self.account)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedEmployee:
+    """Only a trusted provider may supply evidence to the current request."""
+
+    user: User
+    expires_at: int | None = None
+    binding: str | None = field(default=None, repr=False)
+    owner_check: Callable[[], bool] | None = field(default=None, repr=False)
+    set_cookie: bytes | None = field(default=None, repr=False)
+
+
+class EmployeeProvider(Protocol):
+    @property
+    def authority(self) -> str: ...
+
+    async def authenticate(self, request: Request) -> VerifiedEmployee: ...

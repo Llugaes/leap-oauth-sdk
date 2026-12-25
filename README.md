@@ -2,12 +2,13 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 入口读取受信网关注入的员工身份。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前源码版本为 **`0.6.0.dev2`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
+当前源码版本为 **`0.6.0.dev3`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
 | 实际需要 | 使用内容 |
 | --- | --- |
+| 统一 ASGI 员工登录验证和目录调用 | [Auth 和 Provider](#统一员工入口) |
 | 已通过 Keystone 网关保护的 Web 或 MCP 员工入口 | [KeystoneAuth](#keystone)，按请求读取员工账号 |
 | 业务自行验证 Sakamoto 的 MCP 调用 | 原生验签器 + 业务自己的 metadata/路由/权限 |
 | 业务后台统一网页登录 | 按需增加 BrowserSSO 和本站会话 |
@@ -24,16 +25,55 @@
 在仓库根目录运行 `uv build`。试用带 Keystone 支持的本地构建时，在业务项目中安装生成的 wheel。
 
 ```bash
-uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev2-py3-none-any.whl
+uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev3-py3-none-any.whl
 ```
 
-已发布的 Sakamoto 参考版本可显式锁定。
+已发布的上一版可显式锁定。
 
 ```bash
-uv add 'leap-oauth-sdk==0.6.0.dev1'
+uv add 'leap-oauth-sdk==0.6.0.dev2'
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
+
+## 统一员工入口
+
+一个受保护的 ASGI 应用在启动时选择一个 Provider。`auth.middleware` 管理请求生命周期，路由或依赖调用 `await auth.require_user(request)` 才执行认证。登录、回调和公开页面可以与受保护的页面共存。应用负责将原有 `OAuthSDKError` 转成 HTTP 响应，并执行本地角色、CSRF 和写入权限检查。
+
+~~~python
+from leap_oauth_sdk import Auth, SakamotoProvider
+
+# 启动时装配。sso 是原有 BrowserSSO，reader 是可选的 DirectoryClient。
+provider = SakamotoProvider(sso, authority="employees-v2", directory=reader)
+auth = Auth(provider)
+if settings.member_management_enabled:
+    auth.directory.require("search", "resolve_for_grant")
+application = auth.middleware(app)  # 交给 ASGI 服务器
+
+# 路由中的调用与 Provider 无关。
+async def current_user(request):
+    user = await auth.require_user(request)
+    return {"account": user.account, "display_name": user.display_name}
+
+async def add_member(request, account, expected_version):
+    await auth.require_user(request)
+    actor = auth.current_actor(request)
+    roles.require_owner(actor)  # 应用自己的授权和 CSRF 策略
+    verify_csrf(request)
+    target = await auth.directory.resolve_for_grant(request, account=account)
+    return members.add(actor, target, expected_version=expected_version)
+~~~
+
+- **Sakamoto**。上例使用浏览器 Bearer，每次请求通过 `BrowserSSO` 在线检查。纯员工 API 改传 `SakamotoProvider(verifier, authority=..., client_id=...)`，需要原生访问验票器，拒绝带浏览器会话的票。两个入口均只接受指定客户端的直接员工。服务凭证、委托访问和资格探测走各自的原有接口。
+- **浏览器 Cookie**。将上例的 `sso` 换成 `BrowserCookie(manager, "session", serialize)`，从顶层导入 `BrowserCookie`。`manager` 是原有 `CookieSessionManager`。应用提供的 `serialize(value, max_age) -> bytes` 返回完整的单个 Set-Cookie 值，沿用原 Cookie 名称、路径、域和安全属性。续期时中间件在响应头发出前追加该值，应用显式写回同名 Cookie 时以应用为准。登录、回调和退出继续调用已有接口。
+- **存量会话**。应用自有 Cookie 格式需要在 `CookieSessionManager(sso, cipher, legacy_loader=load_old_cookie)` 中解密、校验并转换为 `CookieSession`，首次成功后会回写 SDK 格式。原有会话还绑定了浏览器 SID、本地有效期或 CSRF 时，可在应用的 `BrowserCookie` 子类中覆盖 `resolve`，先调用 `result = await super().resolve(request)`，再检查 `result.context` 和 `result.session.extra` 并返回 `CookieResolution`。保持原有会话上限，续期也要复核绑定。将 CSRF 等业务值留在本次请求中。
+- **Keystone**。从顶层导入 `KeystoneProvider`，受信网关后的登录类应用可改用 `Auth(KeystoneProvider(authority="company", app_id="reports"))`，网关需覆盖外来身份头且后端只允许网关访问。当前适配器提供本次请求的员工身份，缺少服务端目录和平台 Owner 证明。要求目录能力的应用会在 `directory.require(...)` 处明确失败。
+- **账号和证明**。`User` 只保存资料。`(user.authority, user.account)` 是定位业务授权的精确键。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
+- **写入**。在同一请求中先完成异步认证，同步处理器可以调用 `auth.current_actor(request)`。`members.add` 由业务实现，在本次操作中使用刚复核的目标。每次新授权都要重新解析目标。锁内写前调用 `actor.require_current()`，重读业务权限并检查版本。`actor.has_platform_owner()` 只反映已验证的平台证明。认证必须在发响应头前完成。请求结束、检测到断连或票据过期后，证明失效。Cookie 入口取已校验访问票和登录会话中较早的到期时间。后台任务要独立授权。
+
+搜索用 `auth.directory.search(request, query=..., limit=20)`，回显用 `lookup_many(request, accounts=...)`。Sakamoto 每批至多 100 个账号，去重保序。搜索结果仅用于选择，授权时用 `resolve_for_grant` 精确重查。Sakamoto 沿用原目录合同，拒绝已停用人员，`unknown` 仍表示状态未知。目录凭据错误由管理员处理。
+
+接入其他身份客户端时实现 `EmployeeProvider` 的 `authority` 与 `authenticate(request)`，由适配层验证上游并返回 `VerifiedEmployee`。可选的 `directory` 使用相同账号域。业务路由只依赖 `Auth` 和 SDK 自己的数据类型。
 
 <a id="keystone"></a>
 ## Keystone 网关接入
