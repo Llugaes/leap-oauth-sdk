@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from leap_oauth_sdk import (
+    DirectoryDepartment,
     Forbidden,
     InvalidResponse,
     LeapAuthConfig,
@@ -24,7 +25,13 @@ from leap_oauth_sdk.directory import (
     SearchPage,
 )
 from leap_oauth_sdk.employee import User
-from leap_oauth_sdk.native import DirectoryClient, GrantPerson
+from leap_oauth_sdk.native import (
+    DirectoryClient,
+    GrantPerson,
+)
+from leap_oauth_sdk.native import (
+    DirectoryDepartment as NativeDirectoryDepartment,
+)
 
 from .test_native_directory import profile
 
@@ -201,6 +208,13 @@ async def test_search_maps_candidates_departments_and_no_display_backfill():
         ),
         has_more=True,
     )
+    assert page.items[0].departments == (
+        DirectoryDepartment("od_root", "Tech"),
+        DirectoryDepartment("od_hidden", None),
+        DirectoryDepartment("od_blank", "   "),
+        DirectoryDepartment("od_data", " Data "),
+    )
+    assert page.items[1].departments == (DirectoryDepartment("od_only_id", None),)
     assert not hasattr(page.items[0], "binding")
     assert not hasattr(page.items[0], "union_id")
     assert "on_secret" not in repr(page)
@@ -274,6 +288,11 @@ async def test_lookup_many_preserves_states_and_deduplicated_order():
                             person_key="feishu:user_id:u1",
                             user_id="u1",
                             name="First",
+                            department_path=[
+                                {"id": "first", "name": None},
+                                {"id": "od_data", "name": "Data"},
+                                {"id": "leaf", "name": ""},
+                            ],
                             status="active",
                         ),
                     },
@@ -327,6 +346,12 @@ async def test_lookup_many_preserves_states_and_deduplicated_order():
     assert results[1].candidate is None
     assert results[2].candidate is None
     assert results[3].candidate is None
+    assert results[0].candidate.departments == ()
+    assert results[4].candidate.departments == (
+        DirectoryDepartment("first", None),
+        DirectoryDepartment("od_data", "Data"),
+        DirectoryDepartment("leaf", ""),
+    )
     assert results[4].candidate == Candidate(
         user=User(
             authority=AUTHORITY,
@@ -620,3 +645,42 @@ async def test_transport_errors_are_retryable_and_never_reauth(operation: str):
     assert not isinstance(caught.value, ReauthRequired)
     assert caught.value.status == 503
     assert caught.value.retryable is True
+
+
+def test_candidate_departments_preserves_construction_equality_hash_and_validation():
+    assert DirectoryDepartment is NativeDirectoryDepartment
+    user = User(authority=AUTHORITY, account="feishu:user_id:u1", display_name="Alice")
+    nodes = (
+        DirectoryDepartment(id="od_root", name="Tech"),
+        DirectoryDepartment(id="od_hidden", name=None),
+        DirectoryDepartment(id="od_blank", name="   "),
+        DirectoryDepartment(id="od_empty", name=""),
+    )
+
+    legacy = Candidate(user, "active", ("Tech",))
+    with_nodes = Candidate(user, "active", ("Tech",), departments=nodes)
+
+    assert legacy.departments == ()
+    assert with_nodes.departments == nodes
+    assert with_nodes == legacy
+    assert hash(with_nodes) == hash(legacy)
+    assert Candidate(user, "active", ("Other",), departments=nodes) != with_nodes
+
+    with pytest.raises(TypeError):
+        Candidate(user, "active", ("Tech",), nodes)  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        with_nodes.departments = ()  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        with_nodes.departments[0].name = "Changed"  # type: ignore[misc]
+
+    for bad_departments in (
+        list(nodes),
+        ({"id": "od_root", "name": "Tech"},),
+        ("Tech",),
+        (DirectoryDepartment(id="", name="Tech"),),
+        (DirectoryDepartment(id=" od_root", name="Tech"),),
+        (DirectoryDepartment(id="od_root ", name="Tech"),),
+        (DirectoryDepartment(id="od_root", name=123),),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError):
+            Candidate(user=user, status="active", departments=bad_departments)  # type: ignore[arg-type]

@@ -13,11 +13,13 @@ from .browser import (
 from .config import DEFAULT_TOKEN_VERSION, BrowserClientConfig, LeapAuthConfig
 from .cookie_session import (
     CookieCipher,
+    CookieCodec,
+    CookieRecoveryRequired,
     CookieResolution,
     CookieSession,
     CookieSessionManager,
 )
-from .directory import Candidate, GrantTarget, LookupResult, SearchPage
+from .directory import Candidate, DirectoryDepartment, GrantTarget, LookupResult, SearchPage
 from .employee import EmployeeProvider, User, VerifiedEmployee
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .facade import Auth, EmployeeActor, EmployeeDirectory
@@ -48,7 +50,7 @@ from .tokens import (
     VerifiedTokenClaims,
 )
 
-__version__ = "0.6.0.dev3"
+__version__ = "0.6.0.dev4"
 
 
 def static_dir() -> Path:
@@ -69,9 +71,12 @@ __all__ = [
     "BrowserSession",
     "Candidate",
     "CookieCipher",
+    "CookieCodec",
+    "CookieRecoveryRequired",
     "CookieResolution",
     "CookieSession",
     "CookieSessionManager",
+    "DirectoryDepartment",
     "EmployeeActor",
     "EmployeeDirectory",
     "EmployeeProvider",

@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 入口读取受信网关注入的员工身份。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前源码版本为 **`0.6.0.dev3`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
+当前源码版本为 **`0.6.0.dev4`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -25,7 +25,7 @@
 在仓库根目录运行 `uv build`。试用带 Keystone 支持的本地构建时，在业务项目中安装生成的 wheel。
 
 ```bash
-uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev3-py3-none-any.whl
+uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev4-py3-none-any.whl
 ```
 
 已发布的上一版可显式锁定。
@@ -66,7 +66,8 @@ async def add_member(request, account, expected_version):
 
 - **Sakamoto**。上例使用浏览器 Bearer，每次请求通过 `BrowserSSO` 在线检查。纯员工 API 改传 `SakamotoProvider(verifier, authority=..., client_id=...)`，需要原生访问验票器，拒绝带浏览器会话的票。两个入口均只接受指定客户端的直接员工。服务凭证、委托访问和资格探测走各自的原有接口。
 - **浏览器 Cookie**。将上例的 `sso` 换成 `BrowserCookie(manager, "session", serialize)`，从顶层导入 `BrowserCookie`。`manager` 是原有 `CookieSessionManager`。应用提供的 `serialize(value, max_age) -> bytes` 返回完整的单个 Set-Cookie 值，沿用原 Cookie 名称、路径、域和安全属性。续期时中间件在响应头发出前追加该值，应用显式写回同名 Cookie 时以应用为准。登录、回调和退出继续调用已有接口。
-- **存量会话**。应用自有 Cookie 格式需要在 `CookieSessionManager(sso, cipher, legacy_loader=load_old_cookie)` 中解密、校验并转换为 `CookieSession`，首次成功后会回写 SDK 格式。原有会话还绑定了浏览器 SID、本地有效期或 CSRF 时，可在应用的 `BrowserCookie` 子类中覆盖 `resolve`，先调用 `result = await super().resolve(request)`，再检查 `result.context` 和 `result.session.extra` 并返回 `CookieResolution`。保持原有会话上限，续期也要复核绑定。将 CSRF 等业务值留在本次请求中。
+- **存量会话**。双向保留原格式可使用下文的 `CookieCodec`。只需单向迁入 SDK 格式时，继续使用 `legacy_loader`。成功验票后通过 `auth.current_cookie_session(request)` 读取本请求会话及 `extra` 中的 CSRF 等应用字段。
+- **部门展示**。搜索和批量回显中的 `candidate.departments` 按原顺序提供 `DirectoryDepartment(id, name)`。应用自行决定如何显示缺失名称。原 `candidate.department_path` 仍是过滤空值、去掉首尾空白后的名称元组。
 - **Keystone**。从顶层导入 `KeystoneProvider`，受信网关后的登录类应用可改用 `Auth(KeystoneProvider(authority="company", app_id="reports"))`，网关需覆盖外来身份头且后端只允许网关访问。当前适配器提供本次请求的员工身份，缺少服务端目录和平台 Owner 证明。要求目录能力的应用会在 `directory.require(...)` 处明确失败。
 - **账号和证明**。`User` 只保存资料。`(user.authority, user.account)` 是定位业务授权的精确键。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
 - **写入**。在同一请求中先完成异步认证，同步处理器可以调用 `auth.current_actor(request)`。`members.add` 由业务实现，在本次操作中使用刚复核的目标。每次新授权都要重新解析目标。锁内写前调用 `actor.require_current()`，重读业务权限并检查版本。`actor.has_platform_owner()` 只反映已验证的平台证明。认证必须在发响应头前完成。请求结束、检测到断连或票据过期后，证明失效。Cookie 入口取已校验访问票和登录会话中较早的到期时间。后台任务要独立授权。
@@ -268,7 +269,7 @@ sso = BrowserSSO(
 使用 `CookieCipher`/`CookieSessionManager` 管理加密 HttpOnly 会话和原 Cookie 迁入。密钥由业务原安全配置管理，需设置 Secure、SameSite、路径和写接口 Origin/CSRF 保护。SDK 的 single-flight 只在当前进程内共享，不能替代多进程/多副本与服务器端刷新事务。
 
 ```python
-from leap_oauth_sdk import CookieCipher, CookieSessionManager
+from leap_oauth_sdk import CookieCipher, CookieCodec, CookieSessionManager
 
 # secret 为业务原有安全配置中的至少32字符密钥。
 # cookies = CookieSessionManager(sso, CookieCipher(secret))
@@ -278,6 +279,23 @@ from leap_oauth_sdk import CookieCipher, CookieSessionManager
 ```
 
 resolve() 在短票将过期时续期并在线检查会话。同一旧Cookie在当前进程内复用一次刷新及10秒结果；previous_secrets支持密钥轮换，context隔离不同用途，legacy_loader只用于已有旧Cookie的一次迁入。
+
+应用已有加密 Cookie 时，复用原 `CookieCipher` 的密钥和 context。回调只转换解密后的字段，SDK 负责加密和长度检查。
+
+```python
+manager = CookieSessionManager(
+    sso, cipher,
+    codec=CookieCodec(decode=read_payload, encode=write_payload),
+    preserve_session_expiry=True,
+    recovery_seconds=300,
+)
+```
+
+- `read_payload(payload)` 返回 `CookieSession` 或 `None`。将原 SID 写入 `browser_session_id`，原登录上限写入 `auth_expires_at`。开启 `preserve_session_expiry` 后，续期取本地与上游期限的较早值。只有访问票的旧会话传入空刷新值，SDK 会验票并在线检查。
+- `write_payload(session, identity)` 返回原格式的字段字典。签发或回写时可以从已验证的 `identity` 读取展示资料。直接调用 `manager.encode(session)` 时该参数为 `None`。可选的 `refresh_when(session) -> bool` 替代默认的提前 60 秒续期策略，仅在有刷新凭据时调用。
+- `recovery_seconds` 默认值为 0。启用后，若轮换成功且随后的在线检查临时失败，应用应返回 503。`Auth` 中间件在这次响应中追加 `<原名>_recovery`，通过原序列化函数保留 HttpOnly、Secure、SameSite、路径和域。请让序列化函数支持 `Max-Age=0`，并为两枚 Cookie 留出请求头空间。
+- 重试时必须带回原 Cookie 和加密恢复值。有效期取配置窗口、访问票期限和登录期限的最小值。每次重试都重新验票及在线检查，成功后回写原格式并清除恢复值。应用显式登录或退出优先。同一进程的并发合并窗口仍为 10 秒。浏览器未收到恢复响应、提前并发到其他副本或超过恢复期限的请求，需要上游处理轮换重放。
+- 直接使用底层方法时，捕获 `CookieRecoveryRequired`，将其 `recovery` 按 `max_age` 作为 HttpOnly 恢复值返回。重试调用 `resolve(value, recovery=...)` 或对应的异步方法，`result.recovered` 为真时清除恢复值。退出也可把该值传给 `logout` 和 `logout_async`。
 
 Cookie 方法和浏览器同步方法均有对应异步能力；接口参数以源码公开签名为准。不要在旧 session 未验证时仅改 subject 或重建另一套登录。临时超时、5xx/429或一般temporarily_unavailable保留原凭据；刷新冲突按上述会话模式处理，真正撤销/过期才正常重新授权。本地 403 不循环登录。
 

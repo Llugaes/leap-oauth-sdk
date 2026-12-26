@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from .browser import BrowserSSO
-from .cookie_session import CookieResolution, CookieSessionManager
+from .cookie_session import CookieRecoveryRequired, CookieResolution, CookieSessionManager
 from .directory import SakamotoDirectory
 from .employee import Request, User, VerifiedEmployee, validate_key
 from .errors import Forbidden, InvalidResponse, ReauthRequired
@@ -60,6 +60,9 @@ class BrowserCookie:
             raise ValueError("Invalid session cookie name")
 
     def read(self, request: Request) -> str | None:
+        return self._read(request, self.name)
+
+    def _read(self, request: Request, cookie_name: str) -> str | None:
         headers = cast(list[tuple[bytes, bytes]], request.scope.get("headers", ()))
         value: str | None = None
         for key, header in headers:
@@ -67,7 +70,7 @@ class BrowserCookie:
                 continue
             for part in header.split(b";"):
                 name, _, raw = part.strip().partition(b"=")
-                if name != self.name.encode("ascii"):
+                if name != cookie_name.encode("ascii"):
                     continue
                 if value is not None or not raw.isascii():
                     raise ReauthRequired("employee_cookie_invalid", "Invalid session cookie")
@@ -76,12 +79,25 @@ class BrowserCookie:
 
     async def resolve(self, request: Request) -> CookieResolution:
         """Trusted adapters can extend this check for local session bindings."""
-        return await self.sessions.resolve_async(self.read(request))
+        value = self.read(request)
+        if self.sessions.recovery_enabled:
+            recovery = self._read(request, self.name + "_recovery")
+            return await self.sessions.resolve_async(value, recovery=recovery)
+        return await self.sessions.resolve_async(value)
 
     def response_cookie(self, resolved: CookieResolution) -> bytes | None:
         if resolved.cookie is None:
             return None
-        cookie = self.serialize(resolved.cookie, self.sessions.max_age(resolved.session))
+        return self._serialize(resolved.cookie, self.sessions.max_age(resolved.session))
+
+    def recovery_cookie(self, value: str, age: int) -> bytes:
+        cookie = self._serialize(value, age)
+        if b"httponly" not in {part.strip().lower() for part in cookie.split(b";")[1:]}:
+            raise InvalidResponse("employee_cookie_invalid", "Recovery cookie must be HttpOnly")
+        return self.name.encode("ascii") + b"_recovery=" + cookie.partition(b"=")[2]
+
+    def _serialize(self, value: str, age: int) -> bytes:
+        cookie = self.serialize(value, age)
         if (
             not cookie.startswith(self.name.encode("ascii") + b"=")
             or b"\r" in cookie
@@ -134,9 +150,19 @@ class SakamotoProvider:
     async def authenticate(self, request: Request) -> VerifiedEmployee:
         source = self._source
         cookie = None
+        session = None
+        clear_recovery = None
         sign_in_expiry = None
         if isinstance(source, BrowserCookie):
-            resolved = await source.resolve(request)
+            try:
+                resolved = await source.resolve(request)
+            except CookieRecoveryRequired as exc:
+                self._require_direct(exc.context)
+                exc.response_cookie = source.recovery_cookie(exc.recovery, exc.max_age)
+                raise
+            session = resolved.session
+            if resolved.recovered:
+                clear_recovery = source.recovery_cookie("", 0)
             identity = resolved.context
             sign_in_expiry = resolved.session.auth_expires_at
             cookie = source.response_cookie(resolved)
@@ -164,6 +190,8 @@ class SakamotoProvider:
             binding=identity.union_id,
             owner_check=lambda: self._verifier.is_platform_owner(identity),
             set_cookie=cookie,
+            cookie_session=session,
+            clear_recovery=clear_recovery,
         )
 
     def _require_direct(self, identity: NativeIdentity) -> None:

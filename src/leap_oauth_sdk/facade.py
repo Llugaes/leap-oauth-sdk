@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .cookie_session import CookieRecoveryRequired, CookieSession
 from .directory import GrantTarget, LookupResult, SearchPage
 from .employee import EmployeeProvider, Request, User, validate_key
 from .errors import Forbidden, InvalidResponse, ReauthRequired
@@ -62,6 +63,8 @@ class _Scope:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     actor: EmployeeActor | None = None
     set_cookie: bytes | None = field(default=None, repr=False)
+    cookie_session: CookieSession | None = field(default=None, repr=False)
+    recovery_cookie: bytes | None = field(default=None, repr=False)
     started: bool = False
     ended: bool = False
 
@@ -75,17 +78,24 @@ class _Scope:
         self.scope = {}
         self.set_cookie = None
         self.actor = None
+        self.cookie_session = None
+        self.recovery_cookie = None
 
 
 _current: ContextVar[_Scope | None] = ContextVar("leap_employee", default=None)
 
 
-def _with_refresh(message: MutableMapping[str, Any], cookie: bytes) -> MutableMapping[str, Any]:
+def _with_refresh(
+    message: MutableMapping[str, Any], cookie: bytes, *, recovering: bool = False
+) -> MutableMapping[str, Any]:
     # Explicit logout or a replacement login must win over refresh.
     headers: list[tuple[bytes, bytes]] = list(message.get("headers", ()))
-    prefix = cookie.partition(b"=")[0] + b"="
+    name = cookie.partition(b"=")[0]
+    prefixes = (name + b"=",)
+    if recovering:
+        prefixes += (name.removesuffix(b"_recovery") + b"=",)
     for key, value in headers:
-        if key.lower() == b"set-cookie" and value.lstrip().startswith(prefix):
+        if key.lower() == b"set-cookie" and value.lstrip().startswith(prefixes):
             return message
     headers.append((b"set-cookie", cookie))
     return {**message, "headers": headers}
@@ -136,6 +146,14 @@ class Auth:
                         state.set_cookie = None
                         if cookie is not None:
                             message = _with_refresh(message, cookie)
+                        recovery = state.recovery_cookie
+                        state.recovery_cookie = None
+                        if recovery is not None and (
+                            state.actor is not None or message.get("status") == 503
+                        ):
+                            message = _with_refresh(
+                                message, recovery, recovering=state.actor is None
+                            )
                     elif message["type"] == "http.response.body" and not message.get("more_body"):
                         state.close()
                     try:
@@ -168,7 +186,12 @@ class Auth:
             self._state(request)
             if state.actor is None:
                 state.require_open()
-                proof = await self._provider.authenticate(request)
+                try:
+                    proof = await self._provider.authenticate(request)
+                except CookieRecoveryRequired as exc:
+                    state.require_open()
+                    state.recovery_cookie = exc.response_cookie
+                    raise
                 state.require_open()
                 if proof.user.authority != self._authority:
                     raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
@@ -176,7 +199,17 @@ class Auth:
                     proof.user, proof.binding, proof.expires_at, proof.owner_check
                 )
                 state.set_cookie = proof.set_cookie
+                state.cookie_session = proof.cookie_session
+                state.recovery_cookie = proof.clear_recovery
             return self.current_actor(request).user
+
+    def current_cookie_session(self, request: Request) -> CookieSession:
+        """Read the checked browser session only while its employee proof is current."""
+        self.current_actor(request)
+        session = self._state(request).cookie_session
+        if session is None:
+            raise ReauthRequired("employee_cookie_required", "Expected a verified browser cookie")
+        return session
 
     def current_actor(self, request: Request) -> EmployeeActor:
         """For synchronous dependencies and the final check before an application write."""

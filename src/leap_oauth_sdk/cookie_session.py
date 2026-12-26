@@ -3,7 +3,7 @@
 The cookie holds the access and refresh tokens, encrypted and authenticated with a server
 secret. :class:`CookieSessionManager` refreshes shortly before expiry and checks the sign-in
 online on every request. Concurrent requests carrying the same old cookie share one refresh
-inside the process, so a rotation is never replayed by the same replica.
+inside the process during the configured reuse window.
 """
 
 from __future__ import annotations
@@ -14,15 +14,16 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from .browser import BrowserIdentity, BrowserSession, BrowserSSO, LogoutScope
-from .errors import InvalidResponse, OAuthSDKError, ReauthRequired
+from .errors import InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 
 DEFAULT_COOKIE_CONTEXT = "leap-oauth-sdk.cookie.v1"
 #: Browsers drop cookies above ~4 KiB including name and attributes.
@@ -87,6 +88,8 @@ class CookieSession:
     auth_expires_at: int | None = None
     extra: Mapping[str, str] = field(default_factory=lambda: {})
 
+    browser_session_id: str | None = field(default=None, kw_only=True, repr=False)
+
     @classmethod
     def from_browser_session(
         cls, session: BrowserSession, *, extra: Mapping[str, str] | None = None
@@ -109,6 +112,30 @@ class CookieResolution:
     context: BrowserIdentity
     session: CookieSession
     cookie: str | None = field(default=None, repr=False)
+    recovered: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True, slots=True)
+class CookieCodec:
+    """Map a decrypted application payload to a session and back.
+
+    The encoder receives the verified identity on issue and rewrite. It is absent
+    for a direct encode(session) call. Only the manager encrypts the payload.
+    """
+
+    decode: Callable[[dict[str, Any]], CookieSession | None]
+    encode: Callable[[CookieSession, BrowserIdentity | None], Mapping[str, Any]]
+
+
+class CookieRecoveryRequired(Retryable):
+    """Rotation succeeded but online verification must be retried with this sealed value."""
+
+    def __init__(self, error: Retryable, recovery: str, max_age: int, context: BrowserIdentity):
+        super().__init__(error.code, error.message)
+        self.recovery = recovery
+        self.max_age = max_age
+        self.context = context
+        self.response_cookie: bytes | None = None
 
 
 LegacyLoader = Callable[[str], CookieSession | None]
@@ -125,11 +152,21 @@ class CookieSessionManager:
         refresh_margin_seconds: int = 60,
         rotation_reuse_seconds: float = 10.0,
         legacy_loader: LegacyLoader | None = None,
+        codec: CookieCodec | None = None,
+        refresh_when: Callable[[CookieSession], bool] | None = None,
+        preserve_session_expiry: bool = False,
+        recovery_seconds: int = 0,
         now: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if refresh_margin_seconds < 0 or rotation_reuse_seconds < 0:
             raise ValueError("refresh_margin_seconds and rotation_reuse_seconds must be >= 0")
+        if _integer(recovery_seconds) < 0:
+            raise ValueError("recovery_seconds must be >= 0")
+        self._codec = codec
+        self._refresh_when = refresh_when
+        self._preserve_expiry = preserve_session_expiry
+        self._recovery_seconds = recovery_seconds
         self._sso = sso
         self._cipher = cipher
         self._margin = refresh_margin_seconds
@@ -148,44 +185,66 @@ class CookieSessionManager:
 
     # -- encoding ------------------------------------------------------------------------
 
-    def encode(self, session: CookieSession) -> str:
-        value = self._cipher.encrypt(
-            {
-                "v": _PAYLOAD_VERSION,
-                "sub": session.subject_id,
-                "at": session.access_token,
-                "rt": session.refresh_token,
-                "exp": session.expires_at,
-                "aexp": session.auth_expires_at,
-                "x": dict(session.extra),
-            }
-        )
+    @property
+    def recovery_enabled(self) -> bool:
+        return self._recovery_seconds > 0
+
+    def _seal(self, payload: Mapping[str, Any]) -> str:
+        value = self._cipher.encrypt(payload)
         if len(value) > MAX_COOKIE_VALUE_BYTES:
             raise InvalidResponse("browser_cookie_too_large", "session cookie would be too large")
         return value
 
+    def encode(self, session: CookieSession) -> str:
+        if self._codec:
+            return self._seal(self._codec.encode(session, None))
+        payload: dict[str, Any] = {
+            "v": _PAYLOAD_VERSION,
+            "sub": session.subject_id,
+            "at": session.access_token,
+            "rt": session.refresh_token,
+            "exp": session.expires_at,
+            "aexp": session.auth_expires_at,
+            "x": dict(session.extra),
+        }
+        if session.browser_session_id is not None:
+            payload["sid"] = session.browser_session_id
+        return self._seal(payload)
+
+    def _encode_verified(self, session: CookieSession, context: BrowserIdentity) -> str:
+        if self._codec is None:
+            return self.encode(session)
+        return self._seal(self._codec.encode(session, context))
+
     def issue(self, session: BrowserSession, *, extra: Mapping[str, str] | None = None) -> str:
         """Cookie value right after :meth:`BrowserSSO.exchange_code`."""
-        return self.encode(CookieSession.from_browser_session(session, extra=extra))
+        cookie = CookieSession.from_browser_session(session, extra=extra)
+        if self._codec:
+            cookie = replace(cookie, browser_session_id=session.context.browser_session_id)
+        return self._encode_verified(cookie, session.context)
 
     def load(self, value: str | None) -> CookieSession | None:
         payload = self._cipher.decrypt(value)
-        if payload is None or payload.get("v") != _PAYLOAD_VERSION:
+        if payload is None or "_leap_rotation" in payload:
             return None
-        extra: Any = payload.get("x") or {}
-        auth_expires_at = payload.get("aexp")
         try:
-            session = CookieSession(
+            if self._codec:
+                return self._codec.decode(payload)
+            if payload.get("v") != _PAYLOAD_VERSION:
+                return None
+            extra: Any = payload.get("x") or {}
+            auth_expires_at = payload.get("aexp")
+            return CookieSession(
                 subject_id=_text(payload["sub"]),
                 access_token=_text(payload["at"]),
                 refresh_token=_text(payload["rt"]),
                 expires_at=_integer(payload["exp"]),
                 auth_expires_at=None if auth_expires_at is None else _integer(auth_expires_at),
                 extra={str(k): str(v) for k, v in cast(dict[Any, Any], extra).items()},
+                browser_session_id=_text(payload["sid"]) if "sid" in payload else None,
             )
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
-        return session
 
     def max_age(self, session: CookieSession) -> int:
         """Cookie ``Max-Age``: until the root sign-in (or the token) expires."""
@@ -194,32 +253,44 @@ class CookieSessionManager:
 
     # -- per request ---------------------------------------------------------------------
 
-    def resolve(self, value: str | None) -> CookieResolution:
-        session, rewrite = self._load_for_request(value)
-        if self._needs_refresh(session):
-            session = self._refreshed(session, self._refresh_sync(session))
+    def resolve(self, value: str | None, *, recovery: str | None = None) -> CookieResolution:
+        session, rewrite, recovered = self._prepare(value, recovery)
+        fresh = None
+        if not recovered and self._needs_refresh(session):
+            fresh = self._refresh_sync(session)
+            session = self._refreshed(session, fresh)
             rewrite = True
-        context = self._sso.check_session(session.access_token)
-        return self._resolution(context, session, rewrite)
+        with self._checking(value, session, fresh):
+            context = self._sso.check_session(session.access_token)
+        return self._resolution(context, session, rewrite, recovered)
 
-    async def resolve_async(self, value: str | None) -> CookieResolution:
-        session, rewrite = self._load_for_request(value)
-        if self._needs_refresh(session):
-            session = self._refreshed(session, await self._refresh_async(session))
+    async def resolve_async(
+        self, value: str | None, *, recovery: str | None = None
+    ) -> CookieResolution:
+        session, rewrite, recovered = self._prepare(value, recovery)
+        fresh = None
+        if not recovered and self._needs_refresh(session):
+            fresh = await self._refresh_async(session)
+            session = self._refreshed(session, fresh)
             rewrite = True
-        context = await self._sso.check_session_async(session.access_token)
-        return self._resolution(context, session, rewrite)
+        with self._checking(value, session, fresh):
+            context = await self._sso.check_session_async(session.access_token)
+        return self._resolution(context, session, rewrite, recovered)
 
-    def logout(self, value: str | None, scope: LogoutScope = "browser") -> None:
+    def logout(
+        self, value: str | None, scope: LogoutScope = "browser", *, recovery: str | None = None
+    ) -> None:
         """End the sign-in upstream. Clear the cookie only after this returns."""
-        session, _ = self._load_for_request(value)
-        if self._needs_refresh(session):
+        session, _, recovered = self._prepare(value, recovery)
+        if not recovered and self._needs_refresh(session):
             session = self._refreshed(session, self._refresh_sync(session))
         self._sso.logout(session.access_token, scope)
 
-    async def logout_async(self, value: str | None, scope: LogoutScope = "browser") -> None:
-        session, _ = self._load_for_request(value)
-        if self._needs_refresh(session):
+    async def logout_async(
+        self, value: str | None, scope: LogoutScope = "browser", *, recovery: str | None = None
+    ) -> None:
+        session, _, recovered = self._prepare(value, recovery)
+        if not recovered and self._needs_refresh(session):
             session = self._refreshed(session, await self._refresh_async(session))
         await self._sso.logout_async(session.access_token, scope)
 
@@ -233,26 +304,100 @@ class CookieSessionManager:
             rewrite = session is not None
         if session is None:
             raise ReauthRequired("browser_session_missing", "no valid session cookie")
-        if session.auth_expires_at is not None and session.auth_expires_at <= self._now():
-            raise ReauthRequired("browser_session_expired", "browser sign-in has expired")
+        self._require_live(session)
         return session, rewrite
 
+    def _require_live(self, session: CookieSession) -> None:
+        if session.auth_expires_at is not None and session.auth_expires_at <= self._now():
+            raise ReauthRequired("browser_session_expired", "browser sign-in has expired")
+
     def _needs_refresh(self, session: CookieSession) -> bool:
+        if not session.refresh_token:
+            return False
+        if self._refresh_when is not None:
+            return self._refresh_when(session)
         return session.expires_at - self._now() <= self._margin
 
-    @staticmethod
-    def _refreshed(session: CookieSession, fresh: BrowserSession) -> CookieSession:
-        return replace(
+    def _refreshed(self, session: CookieSession, fresh: BrowserSession) -> CookieSession:
+        self._check_binding(session, fresh.context)
+        bind_sid = (
+            self._codec is not None
+            or session.browser_session_id is not None
+            or self.recovery_enabled
+        )
+        updated = replace(
             session,
             access_token=fresh.access_token,
             refresh_token=fresh.refresh_token,
             expires_at=fresh.expires_at,
-            auth_expires_at=fresh.auth_expires_at or session.auth_expires_at,
+            auth_expires_at=self._deadline(session, fresh.auth_expires_at),
+            browser_session_id=fresh.context.browser_session_id if bind_sid else None,
         )
+        self._require_live(updated)
+        return updated
 
-    def _resolution(
-        self, context: BrowserIdentity, session: CookieSession, rewrite: bool
-    ) -> CookieResolution:
+    def _deadline(self, session: CookieSession, deadline: int | None) -> int | None:
+        if deadline is None:
+            return session.auth_expires_at
+        if self._preserve_expiry and session.auth_expires_at is not None:
+            return min(deadline, session.auth_expires_at)
+        return deadline
+
+    @contextmanager
+    def _checking(
+        self, value: str | None, session: CookieSession, fresh: BrowserSession | None
+    ) -> Generator[None]:
+        # Only a *completed* rotation followed by a transient check can be recovered.
+        try:
+            yield
+        except Retryable as exc:
+            if not self.recovery_enabled or fresh is None or not value:
+                raise
+            now = int(self._now())
+            until = min(now + self._recovery_seconds, session.expires_at)
+            if session.auth_expires_at is not None:
+                until = min(until, session.auth_expires_at)
+            if until <= now:
+                raise
+            receipt = self._seal(
+                {
+                    "_leap_rotation": _flight_key(value),
+                    "until": until,
+                    "at": session.access_token,
+                    "rt": session.refresh_token,
+                    "exp": session.expires_at,
+                    "aexp": session.auth_expires_at,
+                    "sid": session.browser_session_id,
+                }
+            )
+            raise CookieRecoveryRequired(exc, receipt, until - now, fresh.context) from exc
+
+    def _prepare(self, value: str | None, recovery: str | None) -> tuple[CookieSession, bool, bool]:
+        session, rewrite = self._load_for_request(value)
+        if not self.recovery_enabled or not value or recovery is None:
+            return session, rewrite, False
+        receipt = self._cipher.decrypt(recovery)
+        if not receipt or "_leap_rotation" not in receipt:
+            raise ReauthRequired("browser_recovery_invalid", "Invalid recovery cookie")
+        if receipt["_leap_rotation"] != _flight_key(value):
+            # A new sign-in may have replaced this cookie in a different tab.
+            return session, rewrite, False
+        if session.browser_session_id is not None and session.browser_session_id != receipt["sid"]:
+            raise ReauthRequired("browser_session_changed", "Browser session mismatch")
+        if receipt["until"] <= self._now():
+            raise ReauthRequired("browser_recovery_expired", "Recovery window expired")
+        restored = replace(
+            session,
+            access_token=receipt["at"],
+            refresh_token=receipt["rt"],
+            expires_at=receipt["exp"],
+            auth_expires_at=self._deadline(session, receipt["aexp"]),
+            browser_session_id=receipt["sid"],
+        )
+        self._require_live(restored)
+        return restored, True, True
+
+    def _check_binding(self, session: CookieSession, context: BrowserIdentity) -> None:
         try:
             expected = self._sso.canonical_subject(session.subject_id)
         except (OAuthSDKError, ValueError) as exc:
@@ -261,10 +406,28 @@ class CookieSessionManager:
             ) from exc
         if context.subject_id != expected:
             raise ReauthRequired("browser_session_subject_changed", "cookie subject mismatch")
+        if (
+            session.browser_session_id is not None
+            and session.browser_session_id != context.browser_session_id
+        ):
+            raise ReauthRequired("browser_session_changed", "Browser session mismatch")
+
+    def _resolution(
+        self, context: BrowserIdentity, session: CookieSession, rewrite: bool, recovered: bool
+    ) -> CookieResolution:
+        self._check_binding(session, context)
+        self._require_live(session)
+        if self._codec is not None:
+            session = replace(
+                session,
+                browser_session_id=context.browser_session_id,
+                expires_at=context.expires_at,
+            )
         if session.subject_id != context.subject_id:
             session = replace(session, subject_id=context.subject_id)
             rewrite = True
-        return CookieResolution(context, session, self.encode(session) if rewrite else None)
+        cookie = self._encode_verified(session, context) if rewrite else None
+        return CookieResolution(context, session, cookie, recovered=recovered)
 
     def _refresh_sync(self, session: CookieSession) -> BrowserSession:
         key = _flight_key(session.refresh_token)

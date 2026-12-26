@@ -4,6 +4,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from .cookie_session import CookieSession
+
 
 class Request(Protocol):
     """Compatible with an ASGI framework request, including Starlette's Request."""
@@ -42,6 +44,8 @@ class VerifiedEmployee:
     binding: str | None = field(default=None, repr=False)
     owner_check: Callable[[], bool] | None = field(default=None, repr=False)
     set_cookie: bytes | None = field(default=None, repr=False)
+    cookie_session: CookieSession | None = field(default=None, kw_only=True, repr=False)
+    clear_recovery: bytes | None = field(default=None, kw_only=True, repr=False)
 
 
 class EmployeeProvider(Protocol):

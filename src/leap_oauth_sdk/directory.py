@@ -8,7 +8,7 @@ from typing import cast
 
 from .employee import User, validate_key
 from .errors import InvalidResponse
-from .native import DirectoryBatchResult, DirectoryClient, DirectoryPerson
+from .native import DirectoryBatchResult, DirectoryClient, DirectoryDepartment, DirectoryPerson
 
 
 def _nonempty_text(value: object) -> bool:
@@ -17,6 +17,18 @@ def _nonempty_text(value: object) -> bool:
 
 def _is_str(value: object) -> bool:
     return isinstance(value, str)
+
+
+def _validate_departments(departments: object) -> None:
+    if not isinstance(departments, tuple):
+        raise ValueError("departments must be a tuple of DirectoryDepartment")
+    for part in cast(tuple[object, ...], departments):
+        if not isinstance(part, DirectoryDepartment):
+            raise ValueError("Expected a DirectoryDepartment")
+        if not _nonempty_text(part.id) or part.id != part.id.strip():
+            raise ValueError("Invalid department id")
+        if part.name is not None and not _is_str(part.name):
+            raise ValueError("Invalid department name")
 
 
 def _validate_search(query: object, limit: object) -> tuple[str, int]:
@@ -52,11 +64,13 @@ class Candidate:
     user: User
     status: str
     department_path: tuple[str, ...] = ()
+    departments: tuple[DirectoryDepartment, ...] = field(default=(), kw_only=True, compare=False)
 
     def __post_init__(self) -> None:
         validate_key(self.status, "status")
         if any(not _nonempty_text(part) for part in self.department_path):
             raise ValueError("department_path entries must be nonempty strings")
+        _validate_departments(self.departments)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,12 +181,17 @@ def _candidate(authority: str, person: DirectoryPerson) -> Candidate:
             email=person.email,
             avatar=person.avatar_url,
         )
-        departments = tuple(
+        department_names = tuple(
             name
             for part in person.department_path
             if part.name is not None and (name := part.name.strip())
         )
-        return Candidate(user=user, status=person.status, department_path=departments)
+        return Candidate(
+            user=user,
+            status=person.status,
+            department_path=department_names,
+            departments=person.department_path,
+        )
     except ValueError as exc:
         raise InvalidResponse(
             "native_directory_response_invalid",
@@ -182,6 +201,7 @@ def _candidate(authority: str, person: DirectoryPerson) -> Candidate:
 
 __all__ = [
     "Candidate",
+    "DirectoryDepartment",
     "GrantTarget",
     "LookupResult",
     "SakamotoDirectory",

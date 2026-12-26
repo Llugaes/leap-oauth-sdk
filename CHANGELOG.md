@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.6.0.dev4（候选）
+
+- Cookie 会话支持应用自定义读写、续期条件、浏览器 SID 绑定及本地期限上限。通过 `Auth.current_cookie_session(request)` 读取本次已核验的会话。
+- 可选启用跨进程续期恢复。轮换成功后遇到在线检查暂时失败，业务继续返回 503。浏览器带回加密恢复值后重新验票和在线检查。
+- 搜索和批量回显新增 `Candidate.departments`，保留缺名节点与原始顺序。旧 `department_path` 仍只包含去空白后的有效名称。
+
 ## 0.6.0.dev3（候选）
 
 - 新增可选的 ASGI 员工入口 `Auth(provider)`。Sakamoto 复用原生验票、浏览器在线检查与 Cookie 轮换。Keystone 复用可信网关的员工身份校验。
