@@ -46,6 +46,29 @@ def test_native_obo_uses_target_audience_and_issue_credential() -> None:
     assert authorization == "Bearer broker-token"
 
 
+@pytest.mark.parametrize(
+    ("contract", "target_key"), [("principal_v1", "target_aud"), ("feishu_native_v2", "audience")]
+)
+def test_exchange_preserves_legacy_default_and_required_native_purpose(
+    contract: str, target_key: str
+) -> None:
+    transport = _transport(200, {"access_token": {"token": "target-token"}})
+    client = DelegationClient(
+        "https://auth.example", identity_contract=contract, http_transport=transport
+    )
+    result = client.exchange_result("source", "target", "broker", ttl_seconds=300, purpose=None)
+    assert result.purpose == "access"
+    expected = {"subject_token": "source", target_key: "target", "ttl_seconds": 300}
+    if contract == "feishu_native_v2":
+        expected["purpose"] = "access"
+    assert transport.calls[0][2] == expected
+    client.exchange("source", "target", "broker", purpose="entitlement_probe")
+    assert transport.calls[1][2]["purpose"] == "entitlement_probe"
+    with pytest.raises(Forbidden, match="purpose"):
+        client.exchange("source", "target", "broker", purpose="")
+    assert len(transport.calls) == 2
+
+
 def test_obo_rejects_unregistered_target_before_network() -> None:
     transport = _transport(200, {"access_token": {"token": "unused"}})
     client = DelegationClient(

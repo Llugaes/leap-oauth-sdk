@@ -68,7 +68,7 @@ class DelegationClient(SakamotoHTTP):
         issue_token: str,
         *,
         ttl_seconds: int | None = None,
-        purpose: str = "access",
+        purpose: str | None = "access",
     ) -> str:
         return self.exchange_result(
             subject_token, target_audience, issue_token, ttl_seconds=ttl_seconds, purpose=purpose
@@ -81,7 +81,7 @@ class DelegationClient(SakamotoHTTP):
         issue_token: str,
         *,
         ttl_seconds: int | None = None,
-        purpose: str = "access",
+        purpose: str | None = "access",
     ) -> DelegatedToken:
         request = _exchange_payload(
             subject_token,
@@ -91,7 +91,7 @@ class DelegationClient(SakamotoHTTP):
             purpose,
             self.identity_contract,
         )
-        self._check_target(target_audience, purpose)
+        effective_purpose = self._check_target(target_audience, purpose)
         response = self._request_sync(
             "POST", self.exchange_path, token=issue_token, payload=request
         )
@@ -105,7 +105,7 @@ class DelegationClient(SakamotoHTTP):
         )
         if isinstance(expires_at, bool) or not isinstance(expires_at, int):
             expires_at = None
-        return DelegatedToken(token, target_audience, purpose, expires_at, response)
+        return DelegatedToken(token, target_audience, effective_purpose, expires_at, response)
 
     async def exchange_async(
         self,
@@ -114,7 +114,7 @@ class DelegationClient(SakamotoHTTP):
         issue_token: str,
         *,
         ttl_seconds: int | None = None,
-        purpose: str = "access",
+        purpose: str | None = "access",
     ) -> str:
         request = _exchange_payload(
             subject_token,
@@ -196,13 +196,17 @@ class DelegationClient(SakamotoHTTP):
                 "delegation_lifetime_invalid", "delegated token exceeds source lifetime"
             )
 
-    def _check_target(self, target_audience: str, purpose: str) -> None:
+    def _check_target(self, target_audience: str, purpose: str | None) -> str:
+        # An omitted legacy purpose requests ordinary access.
+        if purpose is None:
+            purpose = "access"
         if not target_audience.strip():
             raise InvalidResponse("request_invalid", "OBO target audience is required")
         if purpose not in {"access", "entitlement_probe"}:
             raise Forbidden("delegation_purpose_rejected", "OBO purpose is not allowed")
         if self.allowed_audiences is not None and target_audience not in self.allowed_audiences:
             raise Forbidden("delegation_target_rejected", "OBO target audience is not allowed")
+        return purpose
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
@@ -214,16 +218,19 @@ def _exchange_payload(
     target_audience: str,
     issue_token: str,
     ttl_seconds: int | None,
-    purpose: str,
+    purpose: str | None,
     identity_contract: str,
 ) -> dict[str, Any]:
     if not subject_token or not target_audience or not issue_token:
         raise InvalidResponse("request_invalid", "OBO exchange inputs are required")
     payload: dict[str, Any] = {
         "subject_token": subject_token,
-        "purpose": purpose,
         "audience" if identity_contract == "feishu_native_v2" else "target_aud": target_audience,
     }
+    if purpose is not None:
+        payload["purpose"] = purpose
+    elif identity_contract == "feishu_native_v2":
+        payload["purpose"] = "access"
     if ttl_seconds is not None:
         if isinstance(ttl_seconds, bool) or int(ttl_seconds) <= 0:
             raise InvalidResponse("request_invalid", "OBO ttl must be positive")

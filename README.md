@@ -177,6 +177,8 @@ delegation.validate_lineage(
 
 `verified_source` 必须是 `subject_token` 通过来源验票器的结果。代理只使用本地登记的目标和受保护的签发凭据。旧客户端按既有配置选择 `principal_v1`。设备授权的刷新、撤销和升级分别用 `refresh`、`revoke` 和 `upgrade`，本地客户端负责跨进程加锁和原子落盘。浏览器代理如需透传上游状态码，可调用 `await device.post_device_async(action, payload)`。
 
+普通委托调用默认传 `purpose="access"`。兼容旧客户端时可传 `purpose=None`，SDK 在 `principal_v1` 请求中省略该字段，在原生请求中明确发送 `access`。空字符串或未知用途会在联网前被拒绝。
+
 安装资格单独换取 `purpose="entitlement_probe"` 凭据。只向本地登记的资格端点发送。结果按包区分允许、拒绝与暂时未知。
 
 ~~~python
