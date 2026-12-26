@@ -24,7 +24,7 @@
 <a id="install"></a>
 ## 安装
 
-从 [PyPI](https://pypi.org/project/leap-oauth-sdk/0.6.0.dev6/) 安装指定版本。
+从 PyPI 安装指定版本。
 
 ```bash
 uv add 'leap-oauth-sdk==0.6.0.dev6'
