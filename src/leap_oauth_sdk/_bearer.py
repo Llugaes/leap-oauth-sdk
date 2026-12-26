@@ -20,11 +20,14 @@ def validate_token(value: object) -> str:
     return value
 
 
-def extract_token(scope: Mapping[str, Any]) -> str | None:
+def selected_headers(
+    scope: Mapping[str, Any], names: frozenset[bytes]
+) -> list[tuple[bytes, bytes]] | None:
+    """Keep the order and multiplicity of selected ASGI headers. Reject malformed pairs."""
     raw_headers: Any = scope.get("headers", ())
     if isinstance(raw_headers, (bytes, bytearray, str, Mapping)):
         return None
-    matches: list[bytes] = []
+    matches: list[tuple[bytes, bytes]] = []
     try:
         for pair in raw_headers:
             if not isinstance(pair, (tuple, list)):
@@ -35,14 +38,20 @@ def extract_token(scope: Mapping[str, Any]) -> str | None:
             raw_name, raw_value = items
             if not isinstance(raw_name, bytes) or not isinstance(raw_value, bytes):
                 return None
-            if raw_name.lower() == b"authorization":
-                matches.append(raw_value)
+            name = raw_name.lower()
+            if name in names:
+                matches.append((name, raw_value))
     except TypeError:
         return None
-    if len(matches) != 1:
+    return matches
+
+
+def extract_token(scope: Mapping[str, Any]) -> str | None:
+    matches = selected_headers(scope, frozenset({b"authorization"}))
+    if matches is None or len(matches) != 1:
         return None
     try:
-        header = matches[0].decode("ascii")
+        header = matches[0][1].decode("ascii")
     except UnicodeDecodeError:
         return None
     if len(header) <= 7 or header[:7].lower() != "bearer ":

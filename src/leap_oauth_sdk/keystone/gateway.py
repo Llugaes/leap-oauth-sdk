@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 
-from ..errors import Forbidden, InvalidResponse, ReauthRequired
+from ..errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired
 from .identity import KeystoneUser, decode_user
 from .middleware import ASGIApp, protect_http
 
@@ -10,14 +10,14 @@ _APP = b"x-keystone-app"
 _USER = b"x-keystone-user"
 _PRINCIPAL = b"x-access-principal"
 _AGENT = b"x-keystone-agent-id"
-_IDENTITY_HEADERS = frozenset({_APP, _USER, _PRINCIPAL, _AGENT})
+IDENTITY_HEADERS = frozenset({_APP, _USER, _PRINCIPAL, _AGENT})
 
 
 def _validate_app_id(value: object) -> str:
     if not isinstance(value, str) or not value or "," in value:
-        raise ValueError("Expected a non-empty Keystone app_id")
+        raise ConfigurationError("Expected a non-empty Keystone app_id")
     if not value.isascii() or not value.isprintable() or " " in value:
-        raise ValueError("Invalid Keystone app_id")
+        raise ConfigurationError("Invalid Keystone app_id")
     return value
 
 
@@ -27,7 +27,7 @@ def _identity_headers(raw_headers: Iterable[tuple[bytes, bytes]]) -> dict[bytes,
     headers: dict[bytes, bytes] = {}
     for key, value in raw_headers:
         name = key.lower()
-        if name not in _IDENTITY_HEADERS:
+        if name not in IDENTITY_HEADERS:
             continue
         if name in headers:
             raise InvalidResponse("keystone_duplicate_header", "Duplicate gateway identity header")

@@ -6,20 +6,21 @@ import asyncio
 import hmac
 from collections.abc import Awaitable, Callable
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import httpx
 
 from ..browser import AuthorizationRequest, prepare_authorization
-from ..employee import Request, User, VerifiedEmployee, validate_key
-from ..errors import Forbidden, InvalidResponse, ReauthRequired, Retryable
+from ..config import split_endpoint
+from ..employee import Request, User, VerifiedEmployee, validate_setting
+from ..errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
 from .identity import parse_profile
 
 SessionReader = Callable[[Request], Awaitable[tuple[User, int] | None]]
 
 
 def _https(url: str, *, callback: bool = False) -> str:
-    parsed = urlsplit(validate_key(url, "HTTPS URL"))
+    parsed = split_endpoint(validate_setting(url, "HTTPS URL"))
     if (
         parsed.scheme != "https"
         or not parsed.hostname
@@ -32,7 +33,7 @@ def _https(url: str, *, callback: bool = False) -> str:
         or (callback and parsed.port not in (None, 443))
         or (not callback and parsed.path not in ("", "/"))
     ):
-        raise ValueError("Expected a registered HTTPS endpoint")
+        raise ConfigurationError("Expected a registered HTTPS endpoint")
     return url if callback else url.rstrip("/")
 
 
@@ -69,9 +70,11 @@ class KeystoneWeb:
         transport: httpx.BaseTransport | None = None,
     ):
         self._issuer = _https(issuer)
-        self._client_id = validate_key(client_id, "client ID")
-        self._basic = httpx.BasicAuth(self._client_id, validate_key(client_secret, "client secret"))
-        self._authority = validate_key(authority)
+        self._client_id = validate_setting(client_id, "client ID")
+        self._basic = httpx.BasicAuth(
+            self._client_id, validate_setting(client_secret, "client secret")
+        )
+        self._authority = validate_setting(authority, "authority")
         self._load_session = load_session
         self._redirect = (
             {"redirect_uri": _https(redirect_uri, callback=True)}

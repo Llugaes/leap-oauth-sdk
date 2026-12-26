@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.6.0.dev6（候选）
+
+- 新增 `StoredBrowser` 与 `SessionStore`，可用同一个 `WebAuth` 处理服务端 SID 的回调、续期、在线核验和退出。支持旧密文补绑、按原值轮换和请求取消后的提交。测试用内存存储需显式导入。
+- `Auth.require_employee`、`Resource.require_service`、`Resource.require_delegated` 和 `require_proof` 区分员工本人、机器和受托调用。检测到凭据变化、请求结束或传输中断后，当前证明失效。`audit_fields` 提供只读审计字段。
+- 授权目标返回最新 `status`。可按操作增加 `expected_binding` 和 `require_active` 校验，默认兼容旧目录返回的未知状态。保留原有位置参数、相等性和原生授权结果字典。
+- 配置异常 `ConfigurationError` 兼容 `ValueError`。请求异常新增 `requires_login` 和 `unavailable`，原有状态码、重试标记和响应体继续可用。
+
 ## 0.6.0.dev5
 
 - 整合 dev3、dev4 的员工入口和目录能力。现有浏览器、Cookie、机器验票、目录及 JavaScript 接口继续可用。

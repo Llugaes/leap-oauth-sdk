@@ -20,7 +20,14 @@ from urllib.parse import urlencode
 import httpx
 
 from .config import BrowserClientConfig, LeapAuthConfig
-from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 from .native import NativeAccessTokenVerifier, NativeIdentity, valid_user_id
 from .native import select_native_profile as select_native_profile
 
@@ -102,20 +109,20 @@ class BrowserSSO:
         async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if verifier is not None and verifier.config.audience != config.audience:
-            raise ValueError("verifier audience does not match config audience")
+            raise ConfigurationError("verifier audience does not match config audience")
         if token_profile != "feishu_native_v2":
-            raise ValueError("unsupported browser token profile")
+            raise ConfigurationError("unsupported browser token profile")
         if expected_feishu_tenant is None:
-            raise ValueError("native browser SSO requires expected_feishu_tenant")
+            raise ConfigurationError("native browser SSO requires expected_feishu_tenant")
         if verifier is not None and not isinstance(
             cast(object, verifier), NativeAccessTokenVerifier
         ):
-            raise ValueError("native browser SSO requires a native verifier")
+            raise ConfigurationError("native browser SSO requires a native verifier")
         if verifier is not None and (
             verifier.expected_feishu_tenant != expected_feishu_tenant
             or verifier.config.issuer != config.issuer
         ):
-            raise ValueError("native verifier binding does not match browser configuration")
+            raise ConfigurationError("native verifier binding does not match browser configuration")
         verifier = verifier or NativeAccessTokenVerifier(
             config,
             expected_feishu_tenant=expected_feishu_tenant,
@@ -372,6 +379,13 @@ class BrowserSSO:
             )
         return context
 
+    def require_direct_session(self, context: BrowserIdentity) -> None:
+        """Check a verified browser identity against this entry before storing a session."""
+        _require_browser_binding(self._require_context(context))
+        require_direct(context, client_id=self.client.client_id)
+        if context.status == "inactive":
+            raise Forbidden("native_person_inactive", "Employee identity inactive")
+
     def _require_context(self, context: BrowserIdentity) -> BrowserIdentity:
         if not isinstance(cast(object, context), NativeIdentity):
             raise ReauthRequired(
@@ -442,6 +456,18 @@ def _logout_result(response: httpx.Response) -> None:
     error = classify_response(response, rejected="browser_session_revoked")
     if error is not None:
         raise error
+
+
+def require_direct(identity: NativeIdentity, *, client_id: str | None = None) -> None:
+    if (
+        (client_id is not None and identity.client_id != client_id)
+        or identity.purpose != "access"
+        or identity.source.get("channel") != "feishu_oauth"
+        or identity.source.get("exchange_channel") is not None
+        or identity.actor is not None
+        or "parent_jti" in identity.raw_claims
+    ):
+        raise Forbidden("direct_employee_required", "Direct employee identity required")
 
 
 def _require_browser_binding(

@@ -18,13 +18,21 @@ from .cookie_session import (
     CookieResolution,
     CookieSession,
     CookieSessionManager,
+    SessionStore,
 )
 from .delegation import DelegatedToken, DelegationClient
 from .device import DeviceClient, DeviceStart
 from .directory import Candidate, DirectoryDepartment, GrantTarget, LookupResult, SearchPage
 from .eligibility import EligibilityClient, EligibilityResult, EntitlementProbeDescriptor
 from .employee import EmployeeProvider, User, VerifiedEmployee
-from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 from .facade import Auth, EmployeeActor, EmployeeDirectory
 from .mcp import MCPBinding
 from .members import (
@@ -46,15 +54,18 @@ from .principals import (
     PrincipalSelectionError,
     PrincipalStatus,
 )
-from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider
+from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider, StoredBrowser
 from .resource import (
     DelegatedActor,
     EntitlementProbe,
+    RequestProof,
     Resource,
     ResourceBrowserVerifier,
     ResourceProvider,
     SakamotoResourceProvider,
     ServiceActor,
+    audit_fields,
+    require_proof,
 )
 from .tokens import (
     AccessTokenContext,
@@ -64,7 +75,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.0.dev5"
+__version__ = "0.6.0.dev6"
 
 
 def static_dir() -> Path:
@@ -84,6 +95,7 @@ __all__ = [
     "BrowserSSO",
     "BrowserSession",
     "Candidate",
+    "ConfigurationError",
     "CookieCipher",
     "CookieCodec",
     "CookieRecoveryRequired",
@@ -127,6 +139,7 @@ __all__ = [
     "PrincipalStatus",
     "ReauthRequired",
     "RegisteredClaimsPolicy",
+    "RequestProof",
     "Resource",
     "ResourceBrowserVerifier",
     "ResourceProvider",
@@ -135,6 +148,8 @@ __all__ = [
     "SakamotoResourceProvider",
     "SearchPage",
     "ServiceActor",
+    "SessionStore",
+    "StoredBrowser",
     "StoredMembers",
     "User",
     "VerifiedEmployee",
@@ -142,7 +157,9 @@ __all__ = [
     "WebAuth",
     "WebSession",
     "__version__",
+    "audit_fields",
     "classify_response",
+    "require_proof",
     "static_dir",
     "version_conflict",
 ]

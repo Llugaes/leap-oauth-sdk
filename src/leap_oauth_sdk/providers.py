@@ -6,19 +6,28 @@ from typing import cast
 
 from ._bearer import extract_token
 from .browser import BrowserSSO
-from .cookie_session import CookieRecoveryRequired, CookieResolution, CookieSessionManager
+from .browser import require_direct as require_direct
+from .cookie_session import (
+    CookieRecoveryRequired,
+    CookieResolution,
+    CookieSessionManager,
+    SessionStore,
+)
 from .directory import SakamotoDirectory
-from .employee import Request, User, VerifiedEmployee, validate_key
-from .errors import Forbidden, InvalidResponse, ReauthRequired
+from .employee import Request, User, VerifiedEmployee, validate_setting
+from .errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired
 from .keystone import KeystoneAuth
+from .keystone.gateway import IDENTITY_HEADERS
 from .native import DirectoryClient, NativeAccessTokenVerifier, NativeIdentity
 
 
 class KeystoneProvider:
     """Only for a backend reachable through a trusted, header-replacing gateway."""
 
+    credential_headers = IDENTITY_HEADERS
+
     def __init__(self, *, authority: str, app_id: str):
-        validate_key(authority)
+        validate_setting(authority, "authority")
         self._authority = authority
         self._gateway = KeystoneAuth(app_id=app_id)
 
@@ -53,9 +62,9 @@ class BrowserCookie:
     serialize: Callable[[str, int], bytes]
 
     def __post_init__(self) -> None:
-        validate_key(self.name)
+        validate_setting(self.name, "session cookie name")
         if not self.name.isascii() or any(c in self.name for c in " ;=,"):
-            raise ValueError("Invalid session cookie name")
+            raise ConfigurationError("Invalid session cookie name")
 
     def read(self, request: Request) -> str | None:
         return self._read(request, self.name)
@@ -105,6 +114,21 @@ class BrowserCookie:
         return cookie
 
 
+@dataclass(frozen=True, slots=True)
+class StoredBrowser:
+    """Read an opaque browser session key. Storage, SID selection and logout belong to the app."""
+
+    sessions: CookieSessionManager
+    store: SessionStore
+    read_key: Callable[[Request], str | None]
+
+    async def resolve(self, request: Request) -> CookieResolution:
+        key = self.read_key(request)
+        if not key:
+            raise ReauthRequired("browser_session_missing", "Missing session key")
+        return await self.sessions.resolve_stored(key, self.store)
+
+
 def native_user(authority: str, identity: NativeIdentity) -> User:
     try:
         return User(authority, identity.person_key, identity.display.name, identity.display.email)
@@ -112,42 +136,38 @@ def native_user(authority: str, identity: NativeIdentity) -> User:
         raise InvalidResponse("employee_account_invalid", "Invalid employee account") from exc
 
 
-def require_direct(identity: NativeIdentity, *, client_id: str | None = None) -> None:
-    if (
-        (client_id is not None and identity.client_id != client_id)
-        or identity.purpose != "access"
-        or identity.source.get("channel") != "feishu_oauth"
-        or identity.source.get("exchange_channel") is not None
-        or identity.actor is not None
-        or "parent_jti" in identity.raw_claims
-    ):
-        raise Forbidden("direct_employee_required", "Direct employee identity required")
-
-
 class SakamotoProvider:
     """Direct employees only. The configured input determines session checking, never the caller."""
 
     def __init__(
         self,
-        source: NativeAccessTokenVerifier | BrowserSSO | BrowserCookie,
+        source: NativeAccessTokenVerifier | BrowserSSO | BrowserCookie | StoredBrowser,
         *,
         authority: str,
         client_id: str | None = None,
         directory: DirectoryClient | None = None,
     ) -> None:
-        validate_key(authority)
+        validate_setting(authority, "authority")
         self._authority = authority
         self._source = source
+        header = (
+            b"cookie" if isinstance(source, (BrowserCookie, StoredBrowser)) else b"authorization"
+        )
+        self.credential_headers = frozenset({header})
         if isinstance(source, NativeAccessTokenVerifier):
             if not client_id:
-                raise ValueError("Employee bearer authentication requires client_id")
-            validate_key(client_id)
+                raise ConfigurationError("Employee bearer authentication requires client_id")
+            validate_setting(client_id, "client_id")
             self._verifier = source
             self._client_id = client_id
         else:
             if client_id is not None:
-                raise ValueError("Browser client_id is already bound by BrowserSSO")
-            sso = source.sessions.sso if isinstance(source, BrowserCookie) else source
+                raise ConfigurationError("Browser client_id is already bound by BrowserSSO")
+            sso = (
+                source.sessions.sso
+                if isinstance(source, (BrowserCookie, StoredBrowser))
+                else source
+            )
             self._verifier = sso.verifier
             self._client_id = sso.client.client_id
         self.directory: SakamotoDirectory | None = None
@@ -157,7 +177,9 @@ class SakamotoProvider:
                 directory.config.issuer != config.issuer
                 or directory.config.audience != config.audience
             ):
-                raise ValueError("Directory reader must match the employee issuer and audience")
+                raise ConfigurationError(
+                    "Directory reader must match the employee issuer and audience"
+                )
             self.directory = SakamotoDirectory(directory, authority=authority)
 
     @property
@@ -183,6 +205,10 @@ class SakamotoProvider:
             identity = resolved.context
             sign_in_expiry = resolved.session.auth_expires_at
             cookie = source.response_cookie(resolved)
+        elif isinstance(source, StoredBrowser):
+            resolved = await source.resolve(request)
+            identity = resolved.context
+            sign_in_expiry = resolved.session.auth_expires_at
         elif isinstance(source, BrowserSSO):
             identity = await source.check_session_async(bearer_token(request))
         else:

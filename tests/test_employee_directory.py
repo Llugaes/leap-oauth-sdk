@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import pickle
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -475,7 +477,9 @@ async def test_resolve_for_grant_fresh_exact_lookup_keeps_binding_and_allows_unk
         account="feishu:user_id:Ab:01",
         binding=union_id,
     )
+    assert target.status == status
     assert again == target
+    assert again.status == status
     assert requests == [
         ("GET", "/api/v2/feishu/users/search", None),
         ("POST", "/api/v2/feishu/users/resolve", {"person_key": "feishu:user_id:Ab:01"}),
@@ -684,3 +688,99 @@ def test_candidate_departments_preserves_construction_equality_hash_and_validati
     ):
         with pytest.raises(ValueError):
             Candidate(user=user, status="active", departments=bad_departments)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "kind, args",
+    [(GrantPerson, ("user", "on_secret")), (GrantTarget, ("company", "user", "on_secret"))],
+)
+def test_status_preserves_existing_constructors_and_equality(kind, args):
+    legacy = kind(*args)
+    active = kind(*args, status="active")
+    assert legacy.status == "unknown"
+    assert active == legacy and hash(active) == hash(legacy) and repr(active) == repr(legacy)
+    assert kind(*args[:-1], "other") != active
+    with pytest.raises(TypeError):
+        kind(*args, "active")
+    with pytest.raises(FrozenInstanceError):
+        active.status = "inactive"
+    assert replace(active).status == "active"
+    assert pickle.loads(pickle.dumps(active)).status == "active"
+    if kind is GrantPerson:
+        assert (
+            active.to_dict() == legacy.to_dict() == {"person_key": "user", "union_id": "on_secret"}
+        )
+
+
+@pytest.mark.parametrize(
+    "status, error",
+    [
+        (None, InvalidResponse),
+        ("inactive", Forbidden),
+        ("pending", InvalidResponse),
+        ("ACTIVE", InvalidResponse),
+        ("", InvalidResponse),
+        (42, InvalidResponse),
+    ],
+)
+async def test_custom_directory_reader_respects_status(status, error):
+    class Reader:
+        async def resolve_for_grant_async(self, *, person_key):
+            return SimpleNamespace(person_key=person_key, union_id="on_hidden", status=status)
+
+    directory = SakamotoDirectory(Reader(), authority=AUTHORITY)
+    with pytest.raises(error):
+        await directory.resolve_for_grant(account="feishu:user_id:u1")
+
+
+async def test_legacy_directory_status_defaults_to_unknown():
+    class Reader:
+        async def resolve_for_grant_async(self, *, person_key):
+            return SimpleNamespace(person_key=person_key, union_id="on_hidden")
+
+    directory = SakamotoDirectory(Reader(), authority=AUTHORITY)
+    account = "feishu:user_id:u1"
+    target = await directory.resolve_for_grant(account=account)
+    assert target.status == "unknown"
+    target.require_match(authority=AUTHORITY, account=account, expected_binding="on_hidden")
+    # A previously serialized slotted target has no status field.
+    object.__delattr__(target, "status")
+    target.require_match(authority=AUTHORITY, account=account)
+    with pytest.raises(Forbidden):
+        target.require_match(authority=AUTHORITY, account=account, require_active=True)
+
+
+@pytest.mark.parametrize(
+    "changes, error, code",
+    [
+        ({"authority": "OTHER"}, InvalidResponse, "grant_target_mismatch"),
+        ({"account": "User"}, InvalidResponse, "grant_target_mismatch"),
+        ({"status": "inactive"}, Forbidden, "grant_target_inactive"),
+        ({"status": "unknown"}, Forbidden, "grant_target_active_required"),
+        ({"status": "Pending"}, InvalidResponse, "grant_target_status_invalid"),
+        ({"binding": None}, Forbidden, "grant_target_binding_mismatch"),
+        ({"binding": "on_SECRET"}, Forbidden, "grant_target_binding_mismatch"),
+    ],
+)
+def test_grant_guard_rejects_changed_identity_without_leaking_binding(changes, error, code):
+    active = GrantTarget(AUTHORITY, "user", "on_secret", status="active")
+    expected = dict(
+        authority=AUTHORITY, account="user", expected_binding="on_secret", require_active=True
+    )
+    active.require_match(**expected)
+    with pytest.raises(error) as caught:
+        replace(active, **changes).require_match(**expected)
+    assert caught.value.code == code
+    assert "secret" not in str(caught.value.to_dict()).lower()
+
+
+@pytest.mark.parametrize("key", ["authority", "account", "expected_binding"])
+def test_grant_guard_checks_exact_inputs_without_exposing_values(key):
+    target = GrantTarget(AUTHORITY, "one", status="inactive")
+    for invalid in ("", " bad", "bad ", "bad\nkey", "a\u200db", 123, b"bad"):
+        args = {"authority": AUTHORITY, "account": "one", key: invalid}
+        with pytest.raises(ValueError) as caught:
+            target.require_match(**args)
+        assert "bad" not in str(caught.value)
+    with pytest.raises(ValueError):
+        target.require_match(authority=AUTHORITY, account="one", require_active=1)

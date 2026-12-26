@@ -15,10 +15,10 @@ from typing import Any
 from .browser import AuthorizationRequest, BrowserIdentity, BrowserSession, BrowserSSO, LogoutScope
 from .cookie_session import CookieResolution, CookieSession, CookieSessionManager
 from .employee import User
-from .errors import ReauthRequired
+from .errors import ConfigurationError, ReauthRequired
 from .facade import Auth
 from .native import DirectoryClient
-from .providers import BrowserCookie, SakamotoProvider, native_user
+from .providers import BrowserCookie, SakamotoProvider, StoredBrowser, native_user
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +27,9 @@ class WebSession:
 
     ``browser_session`` is populated for a code exchange or bearer refresh.  Cookie
     mode returns ``cookie_session`` and only includes ``cookie`` when the encrypted
-    value was newly issued or rewritten.  The identity is always from the verified
+    value was newly issued or rewritten. Stored mode returns an encrypted
+    ``stored_payload`` on issue and persists later rotations via the supplied store.
+    The identity is always from the verified
     Sakamoto token and is suitable for constructing the common :class:`User`.
     """
 
@@ -37,6 +39,7 @@ class WebSession:
     cookie_session: CookieSession | None = field(default=None, repr=False)
     cookie: str | None = field(default=None, repr=False)
     recovered: bool = False
+    stored_payload: str | None = field(default=None, repr=False, kw_only=True)
 
     @property
     def access_token(self) -> str:
@@ -80,23 +83,28 @@ class WebSession:
 class WebAuth:
     """One Sakamoto web entry assembled from existing SDK components.
 
-    Pass a :class:`BrowserSSO` for bearer mode or a :class:`BrowserCookie` for an
-    encrypted HttpOnly cookie.  The selected source is fixed at construction.  The
+    Pass a :class:`BrowserSSO` for bearer mode, a :class:`BrowserCookie` for an
+    encrypted cookie or a :class:`StoredBrowser` for server-managed sessions.
+    The selected source is fixed at construction. The
     resulting :attr:`auth` is the normal request-bound employee verifier and its
     :attr:`Auth.directory` performs the configured directory re-check before a grant.
     """
 
     def __init__(
         self,
-        source: BrowserSSO | BrowserCookie,
+        source: BrowserSSO | BrowserCookie | StoredBrowser,
         *,
         authority: str,
         directory: DirectoryClient | None = None,
     ) -> None:
         provider = SakamotoProvider(source, authority=authority, directory=directory)
         self._source = source
-        self._sso = source.sessions.sso if isinstance(source, BrowserCookie) else source
-        self._sessions = source.sessions if isinstance(source, BrowserCookie) else None
+        if isinstance(source, (BrowserCookie, StoredBrowser)):
+            self._sso = source.sessions.sso
+            self._sessions = source.sessions
+        else:
+            self._sso = source
+            self._sessions = None
         self._auth = Auth(provider)
         self._authority = authority
 
@@ -112,7 +120,7 @@ class WebAuth:
 
     @property
     def sessions(self) -> CookieSessionManager | None:
-        """The cookie manager in cookie mode, or ``None`` for bearer mode."""
+        """The manager in cookie and stored modes, or ``None`` for bearer mode."""
         return self._sessions
 
     @property
@@ -183,6 +191,8 @@ class WebAuth:
         recovery: str | None = None,
     ) -> WebSession:
         """Refresh a cookie value or bearer refresh token through its original path."""
+        if isinstance(self._source, StoredBrowser):
+            raise ConfigurationError("Stored sessions require refresh_async(store_key)")
         if self._sessions is not None:
             result = self._sessions.resolve(value, recovery=recovery)
             return self._resolved(result)
@@ -196,7 +206,12 @@ class WebAuth:
         expected_subject_id: str | None = None,
         recovery: str | None = None,
     ) -> WebSession:
-        """Async counterpart of :meth:`refresh`."""
+        """In stored mode, pass the application's store key, never a refresh token."""
+        if isinstance(self._source, StoredBrowser):
+            if recovery is not None or expected_subject_id is not None:
+                raise ConfigurationError("Stored refresh requires only a store key")
+            result = await self._source.sessions.resolve_stored(value, self._source.store)
+            return self._resolved(result)
         if self._sessions is not None:
             result = await self._sessions.resolve_async(value, recovery=recovery)
             return self._resolved(result)
@@ -211,6 +226,8 @@ class WebAuth:
         recovery: str | None = None,
     ) -> None:
         """End the upstream browser sign-in through its original session path."""
+        if isinstance(self._source, StoredBrowser):
+            raise ConfigurationError("Stored sessions require logout_async(store_key)")
         if self._sessions is not None:
             self._sessions.logout(value, scope, recovery=recovery)
             return
@@ -223,7 +240,11 @@ class WebAuth:
         *,
         recovery: str | None = None,
     ) -> None:
-        """Async counterpart of :meth:`logout`."""
+        """In stored mode, pass the store key and retire the local SID after success."""
+        if isinstance(self._source, StoredBrowser):
+            checked = await self.refresh_async(value, recovery=recovery)
+            await self._sso.logout_async(checked.access_token, scope)
+            return
         if self._sessions is not None:
             await self._sessions.logout_async(value, scope, recovery=recovery)
             return
@@ -238,15 +259,18 @@ class WebAuth:
                 identity=browser.context,
                 browser_session=browser,
             )
-        cookie = self._sessions.issue(browser, extra=extra)
-        cookie_session = self._sessions.load(cookie)
+        stored = isinstance(self._source, StoredBrowser)
+        issue = self._sessions.issue_stored if stored else self._sessions.issue
+        payload = issue(browser, extra=extra)
+        cookie_session = self._sessions.load(payload)
         if cookie_session is None:
-            raise RuntimeError("issued browser cookie could not be loaded")
+            raise RuntimeError("issued browser session could not be loaded")
         return WebSession(
             user=native_user(self._authority, browser.context),
             identity=browser.context,
             cookie_session=cookie_session,
-            cookie=cookie,
+            cookie=None if stored else payload,
+            stored_payload=payload if stored else None,
         )
 
     def _resolved(self, result: CookieResolution) -> WebSession:

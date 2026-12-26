@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Protocol, cast
 
 import httpx
@@ -13,8 +14,8 @@ import jwt
 
 from ._bearer import token_digest
 from .config import DEFAULT_TOKEN_VERSION, STRICT_ACCESS_TOKEN_MAX_BYTES, LeapAuthConfig
-from .employee import Request, User, VerifiedEmployee, validate_key
-from .errors import Forbidden, ReauthRequired, Retryable
+from .employee import Request, User, VerifiedEmployee, validate_key, validate_setting
+from .errors import ConfigurationError, Forbidden, ReauthRequired, Retryable
 from .facade import Auth, EmployeeActor, ResourceActor
 from .native import NativeAccessTokenVerifier, NativeIdentity
 from .providers import bearer_token, native_user, require_direct
@@ -52,7 +53,7 @@ def verify_native(
 ) -> NativeIdentity:
     """Select a purpose once. Never retry a failed access check as an installation check."""
     if access.required_purpose != "access":
-        raise ValueError("The access verifier must require access")
+        raise ConfigurationError("The access verifier must require access")
     if len(token) > STRICT_ACCESS_TOKEN_MAX_BYTES or not token.isascii():
         raise ReauthRequired("access_token_invalid", "Invalid native token envelope")
     if probe is not None:
@@ -61,7 +62,7 @@ def verify_native(
             or probe.config != access.config
             or probe.expected_feishu_tenant != access.expected_feishu_tenant
         ):
-            raise ValueError("Expected a matching probe verifier for this resource")
+            raise ConfigurationError("Expected a matching probe verifier for this resource")
         if _selector(token).get("purpose") == "entitlement_probe":
             return probe.verify(token)
     return access.verify(token)
@@ -156,6 +157,57 @@ class DelegatedActor(ResourceActor):
     delegation: Mapping[str, Any] = field(repr=False)
 
 
+# The existing live actors are the proof. A profile or an installation probe is not.
+RequestProof = EmployeeActor | ServiceActor | DelegatedActor
+
+
+def require_proof[T: (EmployeeActor, ServiceActor, DelegatedActor)](
+    proof: object, expected: type[T]
+) -> T:
+    """Narrow an already bound proof, including one obtained from a synchronous MCP tool."""
+    if expected not in (EmployeeActor, ServiceActor, DelegatedActor):
+        raise ValueError("Expected one concrete access actor type")
+    if not isinstance(proof, expected):
+        raise Forbidden("actor_kind_mismatch", "Unexpected access actor")
+    if isinstance(proof, ServiceActor) and proof.purpose != "access":
+        raise Forbidden("access_required", "An installation probe cannot authorize access")
+    proof.require_current()
+    return proof
+
+
+def audit_fields(proof: RequestProof) -> Mapping[str, str | bool]:
+    """Return an allowlisted identity snapshot, never reusable as authorization."""
+    if not isinstance(cast(object, proof), RequestProof):
+        raise Forbidden("access_required", "Expected a business access proof")
+    proof.require_current()
+    if isinstance(proof, ServiceActor):
+        if proof.purpose != "access":
+            raise Forbidden("access_required", "Expected a business access proof")
+        return MappingProxyType(
+            {
+                "kind": "service",
+                "authority": proof.issuer,
+                "account": proof.subject_id,
+                "principal_type": proof.principal_type,
+                "platform_owner": False,
+            }
+        )
+    fields: dict[str, str | bool] = {
+        "authority": proof.user.authority,
+        "account": proof.user.account,
+    }
+    if isinstance(proof, DelegatedActor):
+        fields.update(
+            kind="delegated",
+            channel=proof.channel,
+            delegated_by=proof.client_id,
+            platform_owner=False,
+        )
+    else:
+        fields.update(kind="employee", platform_owner=proof.has_platform_owner())
+    return MappingProxyType(fields)
+
+
 @dataclass(frozen=True, slots=True)
 class EntitlementProbe(ResourceActor):
     """Eligibility input for an installation endpoint, never business access."""
@@ -190,6 +242,8 @@ class SakamotoResourceProvider:
     still enforces issuer, audience, tenant, purpose, channel and expiry.
     """
 
+    credential_headers = frozenset({b"authorization"})
+
     def __init__(
         self,
         access: NativeAccessTokenVerifier | AccessTokenVerifier | NativeFactory,
@@ -198,12 +252,12 @@ class SakamotoResourceProvider:
         probe: NativeAccessTokenVerifier | NativeFactory | None = None,
         check_session: Callable[[str, NativeIdentity], None] | None = None,
     ) -> None:
-        self._authority = validate_key(authority)
+        self._authority = validate_setting(authority, "authority")
         self._access = access
         self._probe = probe
         self._check_session = check_session
         if isinstance(access, AccessTokenVerifier) and (probe or check_session):
-            raise ValueError("Machine authentication cannot use an employee verifier")
+            raise ConfigurationError("Machine authentication cannot use an employee verifier")
 
     @property
     def authority(self) -> str:
@@ -338,7 +392,12 @@ class Resource(Auth):
         state = self._ambient_scope()
         if state is None:
             return self._resource_provider.verify(token, allow_probe=allow_probe)
-        if state.auth is not self or state.ended or bearer_token(state) != token:
+        if (
+            state.auth is not self
+            or state.ended
+            or not state.credentials_match()
+            or bearer_token(state) != token
+        ):
             raise ReauthRequired("resource_request_mismatch", "Unexpected request token")
         # A synchronous framework adapter may run in more than one worker thread.
         with state.verification_lock:
@@ -346,12 +405,18 @@ class Resource(Auth):
                 with state.verification():
                     result = self._resource_provider.verify(token, allow_probe=allow_probe)
                     state.require_open()
+                    if isinstance(result.actor, ServiceActor) and result.actor.purpose != "access":
+                        raise Forbidden("access_required", "Expected a service access token")
                     if bearer_token(state) != token:
                         raise ReauthRequired(
                             "resource_request_mismatch", "Request credential changed"
                         )
                     state.resource_digest = token_digest(token)
-                    state.resource = replace(result, request_id=state.request_id)
+                    # A provider may cache a verified identity. Never reactivate a proof
+                    # captured from a previous request, even for the exact same token.
+                    state.resource = replace(
+                        result, actor=replace(result.actor), request_id=state.request_id
+                    )
             proof = state.resource
             if state.ended or not state.credentials_match():
                 raise ReauthRequired("resource_request_mismatch", "Unexpected request token")
@@ -395,8 +460,8 @@ class Resource(Auth):
         state = self._state(request)
         async with state.lock:
             self._state(request)
-            token = bearer_token(request)
             if state.resource is None:
+                token = bearer_token(request)
                 state.require_open()
                 try:
                     await asyncio.to_thread(self.verify, token, allow_probe=probe)
@@ -422,6 +487,14 @@ class Resource(Auth):
         if not isinstance(actor, EmployeeActor):
             raise Forbidden("direct_employee_required", "Direct employee identity required")
         return actor.user
+
+    async def require_service(self, request: Request) -> ServiceActor:
+        """Require a machine acting on its own behalf."""
+        return require_proof(await self.require_actor(request), ServiceActor)
+
+    async def require_delegated(self, request: Request) -> DelegatedActor:
+        """Require a verified party acting on behalf of an employee."""
+        return require_proof(await self.require_actor(request), DelegatedActor)
 
     async def require_probe(self, request: Request) -> EntitlementProbe:
         result = await self._resolve(request, probe=True)

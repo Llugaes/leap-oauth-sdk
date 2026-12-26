@@ -195,3 +195,39 @@ def test_email_changes_only_locate_a_new_person_without_moving_the_old_grant():
     new_selection = directory.resolve_for_grant(email="example@example.com")
     assert original_grant.person_key == "feishu:user_id:u1"
     assert new_selection.person_key == "feishu:user_id:u2"
+
+
+@pytest.mark.parametrize("status", ["active", "unknown", "inactive", "pending"])
+async def test_grant_status_matches_fresh_resolution_across_both_clients(status):
+    from leap_oauth_sdk.native import DirectoryClient
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"items": [profile(union_id="stale")], "has_more": False}
+            )
+        return httpx.Response(200, json={"person": profile(status=status)})
+
+    sync = client(respond)
+    assert sync.search("Example").items[0].union_id == "stale"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        directory = DirectoryClient(
+            LeapAuthConfig(issuer="https://auth.example.com", audience="business"),
+            lookup_token="synthetic",
+            async_http_client=http,
+        )
+        if status in {"active", "unknown"}:
+            first = sync.resolve_for_grant(user_id="u1")
+            second = await directory.resolve_for_grant_async(user_id="u1")
+            assert first.status == second.status == status
+            assert (
+                first.to_dict()
+                == second.to_dict()
+                == {"person_key": "feishu:user_id:u1", "union_id": "on_1"}
+            )
+        else:
+            error = Forbidden if status == "inactive" else InvalidResponse
+            with pytest.raises(error):
+                sync.resolve_for_grant(user_id="u1")
+            with pytest.raises(error):
+                await directory.resolve_for_grant_async(user_id="u1")

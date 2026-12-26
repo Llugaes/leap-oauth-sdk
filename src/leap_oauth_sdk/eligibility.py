@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 import httpx
 
 from ._client import send_transport
-from .errors import Forbidden
+from .errors import ConfigurationError, Forbidden
 from .tokens import AccessTokenContext, AccessTokenVerifier
 
 EligibilityStatus = Literal["allowed", "denied", "unknown"]
@@ -72,7 +72,7 @@ class EligibilityClient:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if timeout_seconds <= 0 or attempt_timeout_seconds <= 0:
-            raise ValueError("probe timeouts must be positive")
+            raise ConfigurationError("probe timeouts must be positive")
         self._http_client = http_client
         self._async_http_client = async_http_client
         self._http_transport = http_transport

@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from ._bearer import header_matches
+from ._bearer import header_matches, selected_headers
 from .cookie_session import CookieRecoveryRequired, CookieSession
 from .directory import GrantTarget, LookupResult, SearchPage
-from .employee import EmployeeProvider, Request, User, VerifiedEmployee, validate_key
-from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .employee import EmployeeProvider, Request, User, VerifiedEmployee, validate_setting
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 from .keystone.middleware import ASGIApp
 
 if TYPE_CHECKING:
@@ -84,6 +92,28 @@ class ResourceActor:
             raise ReauthRequired("resource_not_current", "Resource proof missing or expired")
 
 
+def _header_name(name: object) -> bytes:
+    if (
+        not isinstance(name, bytes)
+        or not name
+        or any(c <= 32 or c >= 127 or c == ord(":") for c in name)
+    ):
+        raise ConfigurationError("Expected an ASCII credential header name in bytes")
+    return name.lower()
+
+
+def _credential_digest(scope: Mapping[str, Any], names: frozenset[bytes]) -> bytes | None:
+    headers = selected_headers(scope, names)
+    if headers is None:
+        return None
+    digest = hashlib.sha256()
+    for pair in headers:
+        for part in pair:
+            digest.update(len(part).to_bytes(8))
+            digest.update(part)
+    return digest.digest()
+
+
 @dataclass(slots=True)
 class _Scope:
     auth: Auth
@@ -93,6 +123,7 @@ class _Scope:
     actor: EmployeeActor | None = None
     resource: VerifiedResource | None = None
     resource_digest: bytes | None = field(default=None, repr=False)
+    employee_digest: bytes | None = field(default=None, repr=False)
     rejection: tuple[type[OAuthSDKError], str, str] | None = field(default=None, repr=False)
     verification_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     set_cookie: bytes | None = field(default=None, repr=False)
@@ -100,9 +131,22 @@ class _Scope:
     recovery_cookie: bytes | None = field(default=None, repr=False)
     started: bool = False
     ended: bool = False
+    credentials_changed: bool = False
 
     def credentials_match(self) -> bool:
-        return self.resource_digest is None or header_matches(self.scope, self.resource_digest)
+        if self.credentials_changed:
+            return False
+        if self.resource_digest is not None:
+            matches = header_matches(self.scope, self.resource_digest)
+        elif self.employee_digest is not None:
+            current = _credential_digest(self.scope, self.auth.credential_headers)
+            matches = self.employee_digest == current
+        else:
+            return True
+        if not matches:
+            # Restoring a previously observed header must not reactivate a rejected proof.
+            self.credentials_changed = True
+        return matches
 
     def require_open(self) -> None:
         if self.started or self.ended:
@@ -138,6 +182,7 @@ class _Scope:
         self.actor = None
         self.resource = None
         self.resource_digest = None
+        self.employee_digest = None
         self.rejection = None
         self.cookie_session = None
         self.recovery_cookie = None
@@ -167,10 +212,16 @@ class Auth:
 
     def __init__(self, provider: EmployeeProvider) -> None:
         directory: EmployeeDirectory | None = getattr(provider, "directory", None)
-        validate_key(provider.authority)
+        validate_setting(provider.authority, "authority")
         if directory is not None and provider.authority != directory.authority:
-            raise ValueError("Directory and employee authority must match")
+            raise ConfigurationError("Directory and employee authority must match")
         self._provider = provider
+        names = getattr(provider, "credential_headers", (b"cookie", b"authorization"))
+        if not isinstance(names, (list, tuple, set, frozenset)) or not names:
+            raise ConfigurationError("Expected a nonempty collection of credential header names")
+        self.credential_headers = frozenset(
+            _header_name(name) for name in cast(Collection[object], names)
+        )
         self._authority = provider.authority
         self.directory = Directory(self, directory)
 
@@ -200,13 +251,19 @@ class Auth:
             with self._bind(scope) as state:
 
                 async def read() -> MutableMapping[str, Any]:
-                    message: MutableMapping[str, Any] = await receive()
+                    try:
+                        message: MutableMapping[str, Any] = await receive()
+                    except BaseException:
+                        state.close()
+                        raise
                     if message["type"] == "http.disconnect":
                         state.close()
                     return message
 
                 async def respond(message: MutableMapping[str, Any]) -> None:
                     if message["type"] == "http.response.start":
+                        if not state.credentials_match():
+                            state.close()
                         cookie = state.set_cookie
                         state.started = True
                         state.set_cookie = None
@@ -224,7 +281,7 @@ class Auth:
                         state.close()
                     try:
                         await send(message)
-                    except OSError:
+                    except BaseException:
                         state.close()
                         raise
 
@@ -258,6 +315,11 @@ class Auth:
             self._state(request)
             if state.actor is None:
                 with state.verification():
+                    state.employee_digest = _credential_digest(
+                        request.scope, self.credential_headers
+                    )
+                    if state.employee_digest is None:
+                        raise ReauthRequired("employee_headers_invalid", "Invalid request headers")
                     try:
                         proof = await self._provider.authenticate(request)
                     except CookieRecoveryRequired as exc:
@@ -267,8 +329,15 @@ class Auth:
                     self._admit(state, proof)
             return self.current_actor(request).user
 
+    async def require_employee(self, request: Request) -> EmployeeActor:
+        """Return the live employee proof, rejecting delegated and machine identities."""
+        await self.require_user(request)
+        return self.current_actor(request)
+
     def _admit(self, state: _Scope, proof: VerifiedEmployee) -> None:
         state.require_open()
+        if not state.credentials_match():
+            raise ReauthRequired("employee_request_mismatch", "Request credential changed")
         if proof.user.authority != self._authority:
             raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
         state.actor = EmployeeActor(proof.user, proof.binding, proof.expires_at, proof.owner_check)
@@ -305,7 +374,7 @@ class Directory:
             if name not in {"search", "lookup_many", "resolve_for_grant"} or not callable(
                 getattr(self._client, name, None)
             ):
-                raise ValueError(f"Missing employee directory capability: {name}")
+                raise ConfigurationError(f"Missing employee directory capability: {name}")
 
     def _reader(self, request: Request, operation: str) -> tuple[EmployeeActor, EmployeeDirectory]:
         actor = self._auth.current_actor(request)
@@ -327,10 +396,23 @@ class Directory:
         actor.require_current()
         return rows
 
-    async def resolve_for_grant(self, request: Request, *, account: str) -> GrantTarget:
+    async def resolve_for_grant(
+        self,
+        request: Request,
+        *,
+        account: str,
+        expected_binding: str | None = None,
+        require_active: bool = False,
+    ) -> GrantTarget:
         actor, reader = self._reader(request, "resolve_for_grant")
         target = await reader.resolve_for_grant(account=account)
         actor.require_current()
-        if target.authority != actor.user.authority or target.account != account:
-            raise InvalidResponse("grant_target_mismatch", "Unexpected grant target")
+        # Apply the SDK's checks to legacy readers that only implement the data fields.
+        GrantTarget.require_match(
+            target,
+            authority=actor.user.authority,
+            account=account,
+            expected_binding=expected_binding,
+            require_active=require_active,
+        )
         return target

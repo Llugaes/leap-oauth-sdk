@@ -11,13 +11,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, cast
-from urllib.parse import urlsplit
 
 import httpx
 import jwt
 
-from .config import STRICT_ACCESS_TOKEN_MAX_BYTES, LeapAuthConfig
-from .errors import Forbidden, InvalidResponse, ReauthRequired, Retryable
+from .config import STRICT_ACCESS_TOKEN_MAX_BYTES, LeapAuthConfig, split_endpoint
+from .errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
 from .tokens import AccessTokenVerifier, RegisteredClaimsPolicy
 
 NATIVE_TOKEN_VERSION = "sakamoto_feishu_access_token.v2"
@@ -149,16 +148,18 @@ class NativeAccessTokenVerifier:
         async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if not expected_feishu_tenant or expected_feishu_tenant != expected_feishu_tenant.strip():
-            raise ValueError("expected_feishu_tenant is required without surrounding whitespace")
+            raise ConfigurationError(
+                "expected_feishu_tenant is required without surrounding whitespace"
+            )
         if required_purpose not in _PURPOSES:
-            raise ValueError("required_purpose must be access or entitlement_probe")
+            raise ConfigurationError("required_purpose must be access or entitlement_probe")
         channels = frozenset(allowed_channels)
         if not channels or not channels <= _CHANNELS:
-            raise ValueError("allowed_channels must contain supported native channels")
+            raise ConfigurationError("allowed_channels must contain supported native channels")
         if not 0 <= config.leeway_seconds <= 60:
-            raise ValueError("native token leeway must be between 0 and 60 seconds")
+            raise ConfigurationError("native token leeway must be between 0 and 60 seconds")
         if not set(config.allowed_algorithms) <= {"EdDSA", "RS256"}:
-            raise ValueError("native token algorithms must be EdDSA or RS256")
+            raise ConfigurationError("native token algorithms must be EdDSA or RS256")
         self._config = config
         self._tenant = expected_feishu_tenant
         self._purpose = required_purpose
@@ -456,6 +457,7 @@ class DirectoryPerson:
 class GrantPerson:
     person_key: str
     union_id: str | None
+    status: str = field(default="unknown", kw_only=True, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, str | None]:
         return {"person_key": self.person_key, "union_id": self.union_id}
@@ -488,9 +490,9 @@ class DirectoryClient:
         async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if not _text(lookup_token):
-            raise ValueError("lookup_token is required")
+            raise ConfigurationError("lookup_token is required")
         base = api_base_url or config.issuer
-        parts = urlsplit(base)
+        parts = split_endpoint(base)
         if (
             parts.scheme not in {"http", "https"}
             or not parts.netloc
@@ -499,11 +501,11 @@ class DirectoryClient:
             or parts.query
             or parts.fragment
         ):
-            raise ValueError(
+            raise ConfigurationError(
                 "directory base URL must be http(s) without credentials, query or fragment"
             )
         if bound_app_id is not None and not _text(bound_app_id):
-            raise ValueError("bound_app_id must be nonempty")
+            raise ConfigurationError("bound_app_id must be nonempty")
         self._base = base.rstrip("/")
         self._credential = lookup_token
         self._bound_app_id = bound_app_id
@@ -800,7 +802,7 @@ def _resolved(payload: dict[str, Any], locator: dict[str, str]) -> DirectoryPers
 def _grant_person(person: DirectoryPerson) -> GrantPerson:
     if person.status == "inactive":
         raise Forbidden("native_person_inactive", "inactive person cannot receive a grant")
-    return GrantPerson(person.person_key, person.union_id)
+    return GrantPerson(person.person_key, person.union_id, status=person.status)
 
 
 def _batch_keys(person_keys: Sequence[str]) -> list[str]:

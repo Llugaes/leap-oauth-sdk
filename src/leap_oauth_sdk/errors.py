@@ -8,6 +8,10 @@ response bodies or other credential material.
 from __future__ import annotations
 
 
+class ConfigurationError(ValueError):
+    """Invalid entry configuration. Fix it at startup, outside a user's login flow."""
+
+
 class OAuthSDKError(Exception):
     """Base class. Prefer catching one of the four categories below."""
 
@@ -22,6 +26,16 @@ class OAuthSDKError(Exception):
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(code={self.code!r}, message={self.message!r})"
+
+    @property
+    def requires_login(self) -> bool:
+        """Only a rejected credential calls for a new login."""
+        return isinstance(self, ReauthRequired)
+
+    @property
+    def unavailable(self) -> bool:
+        """Keep credentials on all upstream failures. Only retryable permits a retry."""
+        return self.status >= 500
 
     def to_dict(self) -> dict[str, str | bool]:
         """JSON body for the service's own error response; read by ``leap-sso.js``."""

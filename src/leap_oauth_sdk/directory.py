@@ -6,8 +6,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
-from .employee import User, validate_key
-from .errors import InvalidResponse
+from .employee import User, validate_key, validate_setting
+from .errors import Forbidden, InvalidResponse
 from .native import DirectoryBatchResult, DirectoryClient, DirectoryDepartment, DirectoryPerson
 
 
@@ -109,12 +109,40 @@ class GrantTarget:
     authority: str
     account: str
     binding: str | None = field(default=None, repr=False)
+    status: str = field(default="unknown", kw_only=True, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         validate_key(self.authority, "authority")
         validate_key(self.account, "account")
         if self.binding is not None:
             validate_key(self.binding, "binding")
+        validate_key(self.status, "status")
+
+    def require_match(
+        self,
+        *,
+        authority: str,
+        account: str,
+        expected_binding: str | None = None,
+        require_active: bool = False,
+    ) -> None:
+        validate_key(authority, "authority")
+        validate_key(account, "account")
+        if expected_binding is not None:
+            validate_key(expected_binding, "expected_binding")
+        if not isinstance(cast(object, require_active), bool):
+            raise ValueError("require_active must be a bool")
+        if self.authority != authority or self.account != account:
+            raise InvalidResponse("grant_target_mismatch", "Unexpected grant target")
+        status: object = getattr(self, "status", "unknown")
+        if not isinstance(status, str) or status not in ("active", "inactive", "unknown"):
+            raise InvalidResponse("grant_target_status_invalid", "Unexpected grant target status")
+        if status == "inactive":
+            raise Forbidden("grant_target_inactive", "Grant target is inactive")
+        if require_active and status != "active":
+            raise Forbidden("grant_target_active_required", "Active grant target is required")
+        if expected_binding is not None and getattr(self, "binding", None) != expected_binding:
+            raise Forbidden("grant_target_binding_mismatch", "Grant target binding does not match")
 
 
 class SakamotoDirectory:
@@ -122,7 +150,7 @@ class SakamotoDirectory:
 
     def __init__(self, client: DirectoryClient, *, authority: str) -> None:
         self._client = client
-        self._authority = validate_key(authority, "authority")
+        self._authority = validate_setting(authority, "authority")
 
     @property
     def authority(self) -> str:
@@ -149,11 +177,20 @@ class SakamotoDirectory:
                 "native_directory_response_invalid",
                 "resolved grant account does not match requested account",
             )
+        raw_status: object = getattr(grant, "status", "unknown")
+        if raw_status == "inactive":
+            raise Forbidden("native_person_inactive", "inactive person cannot receive a grant")
+        if not isinstance(raw_status, str) or raw_status not in ("active", "unknown"):
+            raise InvalidResponse(
+                "native_directory_response_invalid",
+                "native directory returned an invalid grant status",
+            )
         try:
             return GrantTarget(
                 authority=self._authority,
                 account=grant.person_key,
                 binding=grant.union_id,
+                status=raw_status,
             )
         except ValueError as exc:
             raise InvalidResponse(

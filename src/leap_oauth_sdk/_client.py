@@ -10,7 +10,14 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 
 Transport = Callable[..., Any]
 
@@ -67,7 +74,7 @@ class SakamotoHTTP:
         ):
             raise InvalidResponse("url_invalid", "Sakamoto URL is invalid")
         if timeout <= 0:
-            raise ValueError("timeout must be positive")
+            raise ConfigurationError("timeout must be positive")
         self.base_url = base_url.rstrip("/")
         self.identity_contract = identity_contract
         self.timeout = timeout

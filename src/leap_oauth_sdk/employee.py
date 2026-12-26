@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .cookie_session import CookieSession
+from .errors import ConfigurationError
 
 
 class Request(Protocol):
@@ -18,6 +19,13 @@ def validate_key(value: object, name: str = "identity key") -> str:
     if not isinstance(value, str) or not value or value.strip() != value or not value.isprintable():
         raise ValueError(f"Expected a nonempty, exact {name}")
     return value
+
+
+def validate_setting(value: object, name: str) -> str:
+    try:
+        return validate_key(value, name)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 @dataclass(frozen=True, slots=True)

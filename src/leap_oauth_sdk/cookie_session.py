@@ -14,16 +14,16 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from .browser import BrowserIdentity, BrowserSession, BrowserSSO, LogoutScope
-from .errors import InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
+from .errors import ConfigurationError, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 
 DEFAULT_COOKIE_CONTEXT = "leap-oauth-sdk.cookie.v1"
 #: Browsers drop cookies above ~4 KiB including name and attributes.
@@ -47,10 +47,10 @@ class CookieCipher:
         previous_secrets: Sequence[str] = (),
     ) -> None:
         if not context:
-            raise ValueError("context is required")
+            raise ConfigurationError("context is required")
         for value in (secret, *previous_secrets):
             if len(value) < 32:
-                raise ValueError("cookie secrets must be at least 32 characters")
+                raise ConfigurationError("cookie secrets must be at least 32 characters")
         self._fernet = MultiFernet(
             [_fernet(context, value) for value in (secret, *previous_secrets)]
         )
@@ -141,6 +141,40 @@ class CookieRecoveryRequired(Retryable):
 LegacyLoader = Callable[[str], CookieSession | None]
 
 
+class SessionStore(Protocol):
+    """Application storage for opaque SIDs. Values are encrypted, never browser headers.
+
+    load() reads only live rows. rotate() must atomically replace a live row whose
+    original payload still matches, without inserting. Signal conflicts with False
+    or ReauthRequired. Successful writes may return True or None.
+    """
+
+    def lock(self, key: str) -> AbstractAsyncContextManager[object]: ...
+
+    def load(self, key: str) -> str | None | Awaitable[str | None]: ...
+
+    def rotate(
+        self, key: str, before: str, payload: str, expires: int
+    ) -> bool | None | Awaitable[bool | None]: ...
+
+
+async def _load_payload(store: SessionStore, key: str) -> str:
+    value = store.load(key)
+    if isinstance(value, Awaitable):
+        value = await value
+    if not value:
+        raise ReauthRequired("browser_session_missing", "Stored session missing or expired")
+    return value
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Prepared:
+    payload: str
+    session: CookieSession
+    verified: BrowserIdentity | None = None
+    rewrite: bool = False
+
+
 class CookieSessionManager:
     """Load, refresh, check and end cookie sessions for one browser client."""
 
@@ -160,9 +194,11 @@ class CookieSessionManager:
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if refresh_margin_seconds < 0 or rotation_reuse_seconds < 0:
-            raise ValueError("refresh_margin_seconds and rotation_reuse_seconds must be >= 0")
+            raise ConfigurationError(
+                "refresh_margin_seconds and rotation_reuse_seconds must be >= 0"
+            )
         if _integer(recovery_seconds) < 0:
-            raise ValueError("recovery_seconds must be >= 0")
+            raise ConfigurationError("recovery_seconds must be >= 0")
         self._codec = codec
         self._refresh_when = refresh_when
         self._preserve_expiry = preserve_session_expiry
@@ -174,6 +210,7 @@ class CookieSessionManager:
         self._legacy_loader = legacy_loader
         self._now = now
         self._monotonic = monotonic
+        self._pending: set[asyncio.Task[_Prepared]] = set()
         self._lock = threading.Lock()
         self._flights: dict[str, tuple[float, Future[BrowserSession]]] = {}
         self._async_flights: dict[str, tuple[float, asyncio.Future[BrowserSession]]] = {}
@@ -196,8 +233,13 @@ class CookieSessionManager:
         return value
 
     def encode(self, session: CookieSession) -> str:
+        return self._seal(self._payload(session, None))
+
+    def _payload(
+        self, session: CookieSession, context: BrowserIdentity | None
+    ) -> Mapping[str, Any]:
         if self._codec:
-            return self._seal(self._codec.encode(session, None))
+            return self._codec.encode(session, context)
         payload: dict[str, Any] = {
             "v": _PAYLOAD_VERSION,
             "sub": session.subject_id,
@@ -209,7 +251,7 @@ class CookieSessionManager:
         }
         if session.browser_session_id is not None:
             payload["sid"] = session.browser_session_id
-        return self._seal(payload)
+        return payload
 
     def _encode_verified(self, session: CookieSession, context: BrowserIdentity) -> str:
         if self._codec is None:
@@ -222,6 +264,119 @@ class CookieSessionManager:
         if self._codec:
             cookie = replace(cookie, browser_session_id=session.context.browser_session_id)
         return self._encode_verified(cookie, session.context)
+
+    def issue_stored(
+        self, session: BrowserSession, *, extra: Mapping[str, str] | None = None
+    ) -> str:
+        """Seal a verified sign-in for server storage. Send only an opaque SID to the browser."""
+        self.sso.require_direct_session(session.context)
+        stored = replace(
+            CookieSession.from_browser_session(session, extra=extra),
+            browser_session_id=session.context.browser_session_id,
+        )
+        self._require_live(stored)
+        return self._cipher.encrypt(self._payload(stored, session.context))
+
+    async def resolve_stored(self, key: str, store: SessionStore) -> CookieResolution:
+        """Check an existing server-side session, committing rotation before the online check.
+
+        The store's per-key lock must cover every worker that can consume this refresh token.
+        A concurrent logout must make a subsequent load or conditional update fail.
+        """
+        if not isinstance(cast(object, key), str) or not key:
+            raise ReauthRequired("browser_session_missing", "Missing session key")
+        # The task owns both the lock and the commit. Cancelling a waiter, even repeatedly,
+        # must never release the lock while a consumed refresh token is still in the store.
+        task = asyncio.create_task(self._prepare_stored(key, store))
+        self._pending.add(task)
+        task.add_done_callback(self._stored_done)
+        try:
+            prepared = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Give a graceful shutdown a chance to drain the write. A second cancellation
+            # can end this wait, but cannot cancel the owner of the store lock.
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+            raise
+        # A sibling may cross the refresh threshold while this request is online.
+        # Only the exact same sign-in can be rechecked, and only once.
+        rechecked = False
+        while True:
+            session = prepared.session
+            identity = await self.sso.check_session_async(
+                session.access_token, verified=prepared.verified
+            )
+            self.sso.require_direct_session(identity)
+            self._check_binding(session, identity)
+            bound = replace(session, browser_session_id=identity.browser_session_id)
+            async with store.lock(key):
+                current = await _load_payload(store, key)
+                self._require_live(bound)
+                if current == prepared.payload:
+                    if prepared.rewrite or session.browser_session_id is None:
+                        await self._persist(store, key, current, bound, identity)
+                    break
+                successor = self.load(current)
+                if successor == bound:
+                    break  # A sibling already persisted the same binding.
+                if successor is None or not self._same_sign_in(bound, successor):
+                    raise ReauthRequired("browser_session_changed", "Stored session changed")
+                if rechecked:
+                    raise Retryable("browser_session_busy", "Stored session rotated again")
+                prepared = _Prepared(current, successor)
+                rechecked = True
+        self._require_live(bound)
+        if identity.expires_at <= self._now():
+            raise ReauthRequired("browser_session_expired", "Access token expired")
+        return CookieResolution(identity, bound)
+
+    @staticmethod
+    def _same_sign_in(before: CookieSession, after: CookieSession) -> bool:
+        deadline = before.auth_expires_at
+        return (
+            after.subject_id == before.subject_id
+            and after.browser_session_id == before.browser_session_id
+            and after.extra == before.extra
+            and (
+                deadline is None
+                or (after.auth_expires_at is not None and after.auth_expires_at <= deadline)
+            )
+        )
+
+    def _stored_done(self, task: asyncio.Task[_Prepared]) -> None:
+        self._pending.discard(task)
+        if not task.cancelled():
+            task.exception()  # A disconnected waiter may no longer be observing this task.
+
+    async def _prepare_stored(self, key: str, store: SessionStore) -> _Prepared:
+        async with store.lock(key):
+            payload = await _load_payload(store, key)
+            session, rewrite = self._load_for_request(payload)
+            if not self._needs_refresh(session):
+                return _Prepared(payload, session, rewrite=rewrite)
+            fresh = await self.sso.refresh_async(
+                session.refresh_token, expected_subject_id=session.subject_id
+            )
+            self.sso.require_direct_session(fresh.context)
+            updated = self._refreshed(session, fresh, stored=True)
+            payload = await self._persist(store, key, payload, updated, fresh.context)
+            return _Prepared(payload, updated, fresh.context)
+
+    async def _persist(
+        self,
+        store: SessionStore,
+        key: str,
+        before: str,
+        session: CookieSession,
+        identity: BrowserIdentity,
+    ) -> str:
+        payload = self._cipher.encrypt(self._payload(session, identity))
+        expires = session.auth_expires_at or session.expires_at
+        result = store.rotate(key, before, payload, expires)
+        if isinstance(result, Awaitable):
+            result = await result
+        if result is not True and result is not None:
+            raise ReauthRequired("browser_session_changed", "Stored session changed")
+        return payload
 
     def load(self, value: str | None) -> CookieSession | None:
         payload = self._cipher.decrypt(value)
@@ -318,10 +473,13 @@ class CookieSessionManager:
             return self._refresh_when(session)
         return session.expires_at - self._now() <= self._margin
 
-    def _refreshed(self, session: CookieSession, fresh: BrowserSession) -> CookieSession:
+    def _refreshed(
+        self, session: CookieSession, fresh: BrowserSession, *, stored: bool = False
+    ) -> CookieSession:
         self._check_binding(session, fresh.context)
         bind_sid = (
-            self._codec is not None
+            stored
+            or self._codec is not None
             or session.browser_session_id is not None
             or self.recovery_enabled
         )
@@ -330,16 +488,18 @@ class CookieSessionManager:
             access_token=fresh.access_token,
             refresh_token=fresh.refresh_token,
             expires_at=fresh.expires_at,
-            auth_expires_at=self._deadline(session, fresh.auth_expires_at),
+            auth_expires_at=self._deadline(session, fresh.auth_expires_at, stored=stored),
             browser_session_id=fresh.context.browser_session_id if bind_sid else None,
         )
         self._require_live(updated)
         return updated
 
-    def _deadline(self, session: CookieSession, deadline: int | None) -> int | None:
+    def _deadline(
+        self, session: CookieSession, deadline: int | None, *, stored: bool = False
+    ) -> int | None:
         if deadline is None:
             return session.auth_expires_at
-        if self._preserve_expiry and session.auth_expires_at is not None:
+        if (stored or self._preserve_expiry) and session.auth_expires_at is not None:
             return min(deadline, session.auth_expires_at)
         return deadline
 

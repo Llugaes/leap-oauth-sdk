@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前源码版本为 **`0.6.0.dev5`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
+当前源码版本为 **`0.6.0.dev6`（候选），Python 3.12+**。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -13,6 +13,7 @@
 | 业务自行验证 Sakamoto 的 MCP 调用 | [Resource 与 MCPBinding](#mcp-资源端) |
 | 业务后台统一网页登录 | [WebAuth](#网页回调和续期) 或 [Keystone 独立网页登录](#keystone-独立网页登录) |
 | 客户端、Bot 和安装授权 | [设备登录、委托和安装资格](#设备登录委托和安装资格) |
+| 浏览器只保留随机 SID，凭据存在业务库 | [服务端会话](#服务端会话) |
 | 后台选择人员 | 按需增加原生目录客户端 |
 | 识别中央最高管理员 | 当前 native 身份上的签名能力检查 |
 | 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
@@ -23,13 +24,13 @@
 <a id="install"></a>
 ## 安装
 
-安装时显式指定版本。
+当前可从 PyPI 安装已发布的 dev5。
 
 ```bash
 uv add 'leap-oauth-sdk==0.6.0.dev5'
 ```
 
-本地验证可在 SDK 仓库根目录执行 `uv build`，然后在业务项目中安装 `dist` 下生成的 wheel。
+下面的 `StoredBrowser`、分型证明和授权目标校验示例使用 dev6。在 SDK 仓库根目录执行 `uv build`，然后在业务测试环境中用 `uv pip install /path/to/dist/leap_oauth_sdk-0.6.0.dev6-py3-none-any.whl` 安装候选包。
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
 
@@ -53,8 +54,7 @@ async def current_user(request):
     return {"account": user.account, "display_name": user.display_name}
 
 async def add_member(request, account, expected_version):
-    await auth.require_user(request)
-    actor = auth.current_actor(request)
+    actor = await auth.require_employee(request)
     roles.require_owner(actor)  # 应用自己的授权和 CSRF 策略
     verify_csrf(request)
     target = await auth.directory.resolve_for_grant(request, account=account)
@@ -69,7 +69,11 @@ async def add_member(request, account, expected_version):
 - **账号和证明**。`User` 只保存资料。`(user.authority, user.account)` 是定位业务授权的精确键。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
 - **写入**。在同一请求中先完成异步认证，同步处理器可以调用 `auth.current_actor(request)`。`members.add` 由业务实现，在本次操作中使用刚复核的目标。每次新授权都要重新解析目标。锁内写前调用 `actor.require_current()`，重读业务权限并检查版本。`actor.has_platform_owner()` 只反映已验证的平台证明。认证必须在发响应头前完成。请求结束、检测到断连或票据过期后，证明失效。Cookie 入口取已校验访问票和登录会话中较早的到期时间。后台任务要独立授权。
 
+`require_employee` 一次返回请求证明。原有的 `await auth.require_user(request)` 和同步 `auth.current_actor(request)` 继续可用。凭据头在认证时绑定到请求，检查到变化后，恢复原值也无法复用旧证明。自定义 Provider 默认绑定 Cookie 与 Authorization，可在类上声明 `credential_headers = frozenset({b"cookie"})` 等小写字节头名，覆盖实际使用的全部身份头。
+
 搜索用 `auth.directory.search(request, query=..., limit=20)`，回显用 `lookup_many(request, accounts=...)`。Sakamoto 每批至多 100 个账号，去重保序。搜索结果仅用于选择，授权时用 `resolve_for_grant` 精确重查。Sakamoto 沿用原目录合同，拒绝已停用人员，`unknown` 仍表示状态未知。目录凭据错误由管理员处理。
+
+目标已有绑定时，把本地保存的值传给 `expected_binding`，缺失或改变都会拒绝。只允许明确在职人员的操作传 `require_active=True`，此时 `unknown` 也会被拒绝。两项可以同时使用，只查一次目录。已有的 `GrantTarget` 可直接调用 `target.require_match(authority=..., account=..., expected_binding=...)` 检查本次结果。新增的 `status` 是仅限关键字的字段，原有位置参数、相等性与原生 `GrantPerson.to_dict()` 输出保持兼容。
 
 接入其他身份客户端时实现 `EmployeeProvider` 的 `authority` 与 `authenticate(request)`，由适配层验证上游并返回 `VerifiedEmployee`。可选的 `directory` 使用相同账号域。业务路由只依赖 `Auth` 和 SDK 自己的数据类型。
 
@@ -97,6 +101,42 @@ async def callback(code, state):
 ~~~
 
 Cookie 应用把已有 `BrowserCookie` 传给 `WebAuth`，在回调中把 `session.cookie` 写回原来的安全 Cookie。原有请求通过 `web.auth.require_user` 验证，自动续期按 [Cookie 设置](#cookie) 执行。显式续期和登出分别调用 `web.refresh_async(value)`、`web.logout_async(value)`。旧回调若已独立消费并核对 state，可单独传 `code_verifier`。保持原客户端、回调地址、Cookie 编解码和有效期，避免升级时丢失已有会话。
+
+### 服务端会话
+
+浏览器只保存随机 SID 时，在 `WebAuth` 中装配 `StoredBrowser`。沿用原来的 SID 读取和存储键转换、加密密钥、上下文及会话表。下面的 `read_key(request)` 返回存储键，`store.issue`、`set_sid` 和 `pending` 由应用实现。
+
+~~~python
+from leap_oauth_sdk import StoredBrowser, WebAuth
+
+# sessions 是已有的 CookieSessionManager。选定此入口后只读取 SID。
+web = WebAuth(StoredBrowser(sessions, store, read_key), authority="company", directory=reader)
+application = web.auth.middleware(app)
+
+async def finish_login(code, state):
+    saved = pending.consume()
+    if saved is None:
+        raise ValueError("login expired")
+    login = await web.callback_async(code, saved, state=state)
+    if login.stored_payload is None:
+        raise RuntimeError("expected a server-side session")
+    sid = new_random_sid()
+    store.issue(store_key(sid), login.stored_payload, login.auth_expires_at or login.expires_at)
+    return set_sid(sid)  # 只把 SID 写入 Secure、HttpOnly Cookie
+
+async def current_employee(request):
+    return await web.auth.require_employee(request)
+~~~
+
+`SessionStore` 只约定三项能力。读写方法可以是同步函数或异步函数。
+
+- `lock(key)` 提供异步上下文管理器，覆盖能刷新同一条记录的所有进程。
+- `load(key)` 只读有效密文。不存在、失效或退出时返回 `None` 或抛出 `ReauthRequired`。
+- `rotate(key, before, payload, expires)` 只在有效行的密文仍等于 `before` 时原子更新。成功返回 `True` 或 `None`，冲突返回 `False` 或抛出 `ReauthRequired`。禁止用插入补回已退出的记录。存储故障由适配器转换为合适的异常。
+
+同一键串行读取和续期，先落库再逐请求在线验票。请求取消时，正在消费刷新令牌的任务会继续完成提交。旧记录首次成功核验后补齐浏览器绑定，续期保留业务附加字段和原登录期限上限。若在线核验期间另一个请求刚完成同一登录的轮换，SDK 会在线复查新票一次。进程中断或数据库写入失败仍需由应用处理。
+
+服务端模式下 `await web.refresh_async(key)` 和 `await web.logout_async(key, scope="current")` 接收**存储键**。退出成功或已失效后，由应用删除本地记录并清除 SID。临时故障时保留记录。独立回调也可直接用 `sessions.issue_stored(browser_session)` 和 `await sessions.resolve_stored(key, store)`。测试可显式导入 `leap_oauth_sdk.testing.MemorySessionStore`，它用于单事件循环内的合成数据和可控时钟。
 
 ## MCP 资源端
 
@@ -149,6 +189,10 @@ async def account(ctx: Context) -> str:
 框架提供发现地址和认证挑战。应用沿用原有公开地址、Host 和 Origin 校验。每次请求重新查验凭据，当前请求内复用证明。动态客户端 ID 识别调用软件，员工账号来自签名身份。写操作在本地写锁内复查有效期和业务权限。自定义 scope 或已有业务身份模型可用 `MCPBinding()`，在可信验票回调中用 `binding.access_token(..., scopes=..., current=...)` 绑定已验证身份。内置验票入口适合无需额外 OAuth scope 的服务。
 
 普通 HTTP 路由挂载 `resource.middleware` 后，`await resource.require_user(request)` 只接受本人。每个入口显式装配允许的来源，混合路由用 `await resource.require_actor(request)` 区分员工、受托和机器。用单独的 probe 验证器及 `require_probe` 实现安装资格接口。任何本地成员或 Owner 权限都由业务在对应操作时核对。
+
+`RequestProof` 包含 `EmployeeActor`、`ServiceActor` 和 `DelegatedActor`。分别用 `require_employee`、`require_service`、`require_delegated` 声明路由接受的类型。同步工具可以用 `require_proof(binding.current_actor(ctx), EmployeeActor)` 检查类型和时效。安装资格探测单独走 `require_probe`。
+
+`dict(audit_fields(actor))` 可以在证明有效期间取出审计字段。公共字段为 `kind`、`authority`、`account`、`platform_owner`。机器额外给出 `principal_type`，委托额外给出 `channel` 和 `delegated_by`。应用记录实际动作、目标和授权结果，后台任务使用自己的凭据。
 
 ## 设备登录、委托和安装资格
 
@@ -462,6 +506,8 @@ machine = AccessTokenVerifier(
 
 <a id="error-categories"></a>
 ## 错误分类
+
+接入配置错误可捕获 `ConfigurationError`，它继承自 `ValueError`。请求失败时用 `exc.requires_login` 判断是否需要重新登录，`exc.unavailable` 标识 502 或 503，是否适合重试仍看 `exc.retryable`。
 
 | 异常 | 建议状态 | 含义 | 业务处理 |
 | --- | --- | --- | --- |
