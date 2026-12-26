@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前源码版本为 **`0.6.0.dev6`（候选），Python 3.12+**。SDK 的配置由业务原有配置层传入。
+当前预发行版为 **`0.6.0.dev6`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -24,13 +24,11 @@
 <a id="install"></a>
 ## 安装
 
-当前可从 PyPI 安装已发布的 dev5。
+从 [PyPI](https://pypi.org/project/leap-oauth-sdk/0.6.0.dev6/) 安装指定版本。
 
 ```bash
-uv add 'leap-oauth-sdk==0.6.0.dev5'
+uv add 'leap-oauth-sdk==0.6.0.dev6'
 ```
-
-下面的 `StoredBrowser`、分型证明和授权目标校验示例使用 dev6。在 SDK 仓库根目录执行 `uv build`，然后在业务测试环境中用 `uv pip install /path/to/dist/leap_oauth_sdk-0.6.0.dev6-py3-none-any.whl` 安装候选包。
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
 

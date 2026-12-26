@@ -1,6 +1,6 @@
 # 版本记录
 
-## 0.6.0.dev6（候选）
+## 0.6.0.dev6
 
 - 新增 `StoredBrowser` 与 `SessionStore`，可用同一个 `WebAuth` 处理服务端 SID 的回调、续期、在线核验和退出。支持旧密文补绑、按原值轮换和请求取消后的提交。测试用内存存储需显式导入。
 - `Auth.require_employee`、`Resource.require_service`、`Resource.require_delegated` 和 `require_proof` 区分员工本人、机器和受托调用。检测到凭据变化、请求结束或传输中断后，当前证明失效。`audit_fields` 提供只读审计字段。
