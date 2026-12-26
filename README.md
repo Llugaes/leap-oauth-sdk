@@ -1,8 +1,8 @@
 # leap-oauth-sdk
 
-业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 入口读取受信网关注入的员工身份。业务根据身份判断本地角色、数据范围和操作权限。
+业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前源码版本为 **`0.6.0.dev4`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
+当前源码版本为 **`0.6.0.dev5`，Python 3.12+**。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -10,8 +10,9 @@
 | --- | --- |
 | 统一 ASGI 员工登录验证和目录调用 | [Auth 和 Provider](#统一员工入口) |
 | 已通过 Keystone 网关保护的 Web 或 MCP 员工入口 | [KeystoneAuth](#keystone)，按请求读取员工账号 |
-| 业务自行验证 Sakamoto 的 MCP 调用 | 原生验签器 + 业务自己的 metadata/路由/权限 |
-| 业务后台统一网页登录 | 按需增加 BrowserSSO 和本站会话 |
+| 业务自行验证 Sakamoto 的 MCP 调用 | [Resource 与 MCPBinding](#mcp-资源端) |
+| 业务后台统一网页登录 | [WebAuth](#网页回调和续期) 或 [Keystone 独立网页登录](#keystone-独立网页登录) |
+| 客户端、Bot 和安装授权 | [设备登录、委托和安装资格](#设备登录委托和安装资格) |
 | 后台选择人员 | 按需增加原生目录客户端 |
 | 识别中央最高管理员 | 当前 native 身份上的签名能力检查 |
 | 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
@@ -22,17 +23,13 @@
 <a id="install"></a>
 ## 安装
 
-在仓库根目录运行 `uv build`。试用带 Keystone 支持的本地构建时，在业务项目中安装生成的 wheel。
+安装时显式指定版本。
 
 ```bash
-uv add /path/to/dist/leap_oauth_sdk-0.6.0.dev4-py3-none-any.whl
+uv add 'leap-oauth-sdk==0.6.0.dev5'
 ```
 
-已发布的上一版可显式锁定。
-
-```bash
-uv add 'leap-oauth-sdk==0.6.0.dev2'
-```
+本地验证可在 SDK 仓库根目录执行 `uv build`，然后在业务项目中安装 `dist` 下生成的 wheel。
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
 
@@ -75,6 +72,141 @@ async def add_member(request, account, expected_version):
 搜索用 `auth.directory.search(request, query=..., limit=20)`，回显用 `lookup_many(request, accounts=...)`。Sakamoto 每批至多 100 个账号，去重保序。搜索结果仅用于选择，授权时用 `resolve_for_grant` 精确重查。Sakamoto 沿用原目录合同，拒绝已停用人员，`unknown` 仍表示状态未知。目录凭据错误由管理员处理。
 
 接入其他身份客户端时实现 `EmployeeProvider` 的 `authority` 与 `authenticate(request)`，由适配层验证上游并返回 `VerifiedEmployee`。可选的 `directory` 使用相同账号域。业务路由只依赖 `Auth` 和 SDK 自己的数据类型。
+
+## 网页、回调和续期
+
+`WebAuth` 把登录生命周期和受保护路由绑定到同一个 Sakamoto 客户端。下面的 `pending` 代表当前浏览器专属的短期服务端存储。保存时绑定浏览器，取出时原子消费，取不到就终止回调。
+
+~~~python
+from leap_oauth_sdk import WebAuth
+
+web = WebAuth(sso, authority="company", directory=reader)
+application = web.auth.middleware(app)
+
+def login():
+    flow = web.start()
+    pending.save(flow)
+    return redirect(flow.url)
+
+async def callback(code, state):
+    saved = pending.consume()
+    if saved is None:
+        raise ValueError("login expired")
+    session = await web.callback_async(code, saved, state=state)
+    return session.to_browser_payload()  # 仅用于已有的浏览器 Bearer 模式
+~~~
+
+Cookie 应用把已有 `BrowserCookie` 传给 `WebAuth`，在回调中把 `session.cookie` 写回原来的安全 Cookie。原有请求通过 `web.auth.require_user` 验证，自动续期按 [Cookie 设置](#cookie) 执行。显式续期和登出分别调用 `web.refresh_async(value)`、`web.logout_async(value)`。旧回调若已独立消费并核对 state，可单独传 `code_verifier`。保持原客户端、回调地址、Cookie 编解码和有效期，避免升级时丢失已有会话。
+
+## MCP 资源端
+
+业务按自己的框架版本安装 `mcp`。已有的 `NativeAccessTokenVerifier` 要绑定受信签发方、本资源的 audience、企业租户、`access` 用途和允许的来源。下例只允许 `feishu_oauth` 渠道的员工。这里的 `check_session(token, identity)` 是已有的同步在线会话检查，失败必须抛出对应的 SDK 异常。未提供检查器时带 `browser_sid` 的凭据会被拒绝。
+
+~~~python
+from leap_oauth_sdk import MCPBinding, Resource, SakamotoResourceProvider
+
+resource = Resource(SakamotoResourceProvider(
+    verifier, authority="company", check_session=check_session,
+))
+binding = MCPBinding(resource)
+settings = binding.auth_settings(
+    issuer="https://auth.example.com", resource="https://app.example.com/mcp/",
+)
+~~~
+
+安装 `mcp 1.x` 时，用以下方式构建 FastMCP。子类会在独立启动和子应用挂载时安装中间件。
+
+~~~python
+from mcp.server.fastmcp import Context, FastMCP
+
+server = binding.server_class(FastMCP)(
+    "Example", auth=settings, token_verifier=binding.token_verifier,
+    streamable_http_path="/mcp/", stateless_http=True,
+)
+application = server.streamable_http_app()
+~~~
+
+安装 `mcp 2.x` 时，在对外提供服务的 HTTP 应用上安装中间件。
+
+~~~python
+from mcp.server.mcpserver import Context, MCPServer
+
+server = MCPServer("Example", auth=settings, token_verifier=binding.token_verifier)
+application = server.streamable_http_app(streamable_http_path="/mcp/", stateless_http=True)
+application.add_middleware(binding.middleware)
+~~~
+
+两种版本的工具共用同一取人方式。
+
+~~~python
+@server.tool(name="account")
+async def account(ctx: Context) -> str:
+    actor = binding.current_actor(ctx)
+    actor.require_current()
+    return actor.user.account
+~~~
+
+框架提供发现地址和认证挑战。应用沿用原有公开地址、Host 和 Origin 校验。每次请求重新查验凭据，当前请求内复用证明。动态客户端 ID 识别调用软件，员工账号来自签名身份。写操作在本地写锁内复查有效期和业务权限。自定义 scope 或已有业务身份模型可用 `MCPBinding()`，在可信验票回调中用 `binding.access_token(..., scopes=..., current=...)` 绑定已验证身份。内置验票入口适合无需额外 OAuth scope 的服务。
+
+普通 HTTP 路由挂载 `resource.middleware` 后，`await resource.require_user(request)` 只接受本人。每个入口显式装配允许的来源，混合路由用 `await resource.require_actor(request)` 区分员工、受托和机器。用单独的 probe 验证器及 `require_probe` 实现安装资格接口。任何本地成员或 Owner 权限都由业务在对应操作时核对。
+
+## 设备登录、委托和安装资格
+
+~~~python
+from leap_oauth_sdk import (
+    DelegationClient, DeviceClient, EligibilityClient, EntitlementProbeDescriptor,
+)
+
+issuer = "https://auth.example.com"
+device = DeviceClient(issuer, identity_contract="feishu_native_v2", audience="cli")
+flow = device.start(renewable_session=True)
+show_to_user(flow.verification_uri, flow.user_code)
+session = device.wait(flow)
+save_session_atomically(session)
+
+delegation = DelegationClient(issuer, allowed_audiences={"records"})
+actor, method = delegation.source_actor(verified_source, broker="registered-broker")
+issue_credential = configured_credential(actor, method)
+token = delegation.exchange(subject_token, "records", issue_credential)
+target = records_verifier.verify(token)
+delegation.validate_lineage(
+    source_claims=verified_source.raw_claims, target_claims=target.raw_claims,
+    expected_actor=actor, target_audience="records",
+)
+~~~
+
+`verified_source` 必须是 `subject_token` 通过来源验票器的结果。代理只使用本地登记的目标和受保护的签发凭据。旧客户端按既有配置选择 `principal_v1`。设备授权的刷新、撤销和升级分别用 `refresh`、`revoke` 和 `upgrade`，本地客户端负责跨进程加锁和原子落盘。浏览器代理如需透传上游状态码，可调用 `await device.post_device_async(action, payload)`。
+
+安装资格单独换取 `purpose="entitlement_probe"` 凭据。只向本地登记的资格端点发送。结果按包区分允许、拒绝与暂时未知。
+
+~~~python
+target = EntitlementProbeDescriptor("records", "https://app.example.com/install/check")
+results = EligibilityClient().probe(probe_token, ["report"], target)
+can_install = results["report"].status == "allowed"
+~~~
+
+## Keystone 独立网页登录
+
+服务端保存应用密钥和一次性授权状态，选择独立的 HTTPS 回调。此入口走授权码、PKCE S256 和用户信息接口。实际部署需在平台登记应用和回调，并确认服务端可以访问相应端点。
+
+~~~python
+from leap_oauth_sdk import Auth
+from leap_oauth_sdk.keystone import KeystoneWeb
+
+login_provider = KeystoneWeb(
+    issuer="https://auth.example.com", client_id=client_id, client_secret=secret,
+    redirect_uri="https://app.example.com/callback", authority="company",
+    load_session=load_local_session,
+)
+auth = Auth(login_provider)
+application = auth.middleware(app)
+# 起始请求保存 login_provider.start()，跳转到返回值的 url。
+# 回调请求中，pending.consume 只消费这个浏览器的待授权记录。
+user = login_provider.callback(code, state=state, consume=pending.consume)
+create_local_session(user)
+~~~
+
+应用为登录结果创建有期限的本站会话。`load_local_session` 是异步函数，返回已核验的 `(User, expires_at)` 或 `None`，期限为 Unix 秒。账号采用原始 `username`。该流程只提供登录身份。本站的续期、撤销、角色和管理员授权仍需明确配置。
 
 <a id="keystone"></a>
 ## Keystone 网关接入

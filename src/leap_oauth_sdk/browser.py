@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
@@ -45,6 +46,19 @@ class AuthorizationRequest:
     url: str
     state: str
     code_verifier: str = field(repr=False)
+
+
+def prepare_authorization(build_url: Callable[[str, str], str]) -> AuthorizationRequest:
+    """Create a fresh state, verifier and S256 challenge for one browser sign-in."""
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    url = build_url(state, challenge)
+    return AuthorizationRequest(url=url, state=state, code_verifier=verifier)
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,15 +182,11 @@ class BrowserSSO:
     def start_authorization(self, *, explicit: bool = False) -> AuthorizationRequest:
         """Generate state and PKCE on the server. Keep ``state`` and ``code_verifier`` in an
         encrypted, short-lived cookie until the callback."""
-        state = secrets.token_urlsafe(32)
-        verifier = secrets.token_urlsafe(64)
-        challenge = (
-            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
-            .rstrip(b"=")
-            .decode("ascii")
+        return prepare_authorization(
+            lambda state, challenge: self.authorization_url(
+                state=state, code_challenge=challenge, explicit=explicit
+            )
         )
-        url = self.authorization_url(state=state, code_challenge=challenge, explicit=explicit)
-        return AuthorizationRequest(url=url, state=state, code_verifier=verifier)
 
     # -- token endpoint ----------------------------------------------------------------
 

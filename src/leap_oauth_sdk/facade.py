@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from ._bearer import header_matches
 from .cookie_session import CookieRecoveryRequired, CookieSession
 from .directory import GrantTarget, LookupResult, SearchPage
-from .employee import EmployeeProvider, Request, User, validate_key
-from .errors import Forbidden, InvalidResponse, ReauthRequired
+from .employee import EmployeeProvider, Request, User, VerifiedEmployee, validate_key
+from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .keystone.middleware import ASGIApp
+
+if TYPE_CHECKING:
+    from .resource import VerifiedResource
 
 
 class EmployeeDirectory(Protocol):
@@ -44,6 +49,7 @@ class EmployeeActor:
             state is not None
             and not state.ended
             and state.actor is self
+            and state.credentials_match()
             and (expiry is None or time.time() < expiry)
         )
 
@@ -56,21 +62,73 @@ class EmployeeActor:
             raise ReauthRequired("employee_not_current", "Employee proof missing or expired")
 
 
+class ResourceActor:
+    """Live proof for non-employee identities admitted by Resource."""
+
+    __slots__ = ()
+    expires_at: int
+
+    def is_current(self) -> bool:
+        state = _current.get()
+        return (
+            state is not None
+            and not state.ended
+            and state.resource is not None
+            and state.resource.actor is self
+            and state.credentials_match()
+            and time.time() < self.expires_at
+        )
+
+    def require_current(self) -> None:
+        if not self.is_current():
+            raise ReauthRequired("resource_not_current", "Resource proof missing or expired")
+
+
 @dataclass(slots=True)
 class _Scope:
     auth: Auth
     scope: Mapping[str, Any] = field(repr=False)
+    request_id: object = field(default_factory=object)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     actor: EmployeeActor | None = None
+    resource: VerifiedResource | None = None
+    resource_digest: bytes | None = field(default=None, repr=False)
+    rejection: tuple[type[OAuthSDKError], str, str] | None = field(default=None, repr=False)
+    verification_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     set_cookie: bytes | None = field(default=None, repr=False)
     cookie_session: CookieSession | None = field(default=None, repr=False)
     recovery_cookie: bytes | None = field(default=None, repr=False)
     started: bool = False
     ended: bool = False
 
+    def credentials_match(self) -> bool:
+        return self.resource_digest is None or header_matches(self.scope, self.resource_digest)
+
     def require_open(self) -> None:
         if self.started or self.ended:
             raise Forbidden("employee_response_started", "Authenticate before sending headers")
+
+    @contextmanager
+    def verification(self) -> Generator[None]:
+        """Called under the entry lock. Siblings share a refusal as well as a success."""
+        self.require_open()
+        if self.rejection is not None:
+            category, code, message = self.rejection
+            raise category(code, message)
+        try:
+            yield
+        except asyncio.CancelledError:
+            self.close()
+            raise
+        except OAuthSDKError as exc:
+            # Keep only the public error, never a traceback or a rotated Cookie.
+            categories = (ReauthRequired, Forbidden, Retryable, InvalidResponse)
+            category = next((kind for kind in categories if isinstance(exc, kind)), InvalidResponse)
+            self.rejection = (category, exc.code, exc.message)
+            raise
+        except Exception:
+            self.rejection = (Retryable, "verification_unavailable", "Verification failed")
+            raise
 
     def close(self) -> None:
         # Child tasks inherit the same object. A ContextVar reset alone would leave it live.
@@ -78,6 +136,9 @@ class _Scope:
         self.scope = {}
         self.set_cookie = None
         self.actor = None
+        self.resource = None
+        self.resource_digest = None
+        self.rejection = None
         self.cookie_session = None
         self.recovery_cookie = None
 
@@ -131,6 +192,11 @@ class Auth:
                 await app(scope, receive, send)
                 return
 
+            outer = _current.get()
+            if outer is not None and outer.auth is self and outer.scope is scope:
+                await app(scope, receive, send)
+                return
+
             with self._bind(scope) as state:
 
                 async def read() -> MutableMapping[str, Any]:
@@ -166,14 +232,20 @@ class Auth:
 
         return wrapped
 
+    @staticmethod
+    def _ambient_scope() -> _Scope | None:
+        # A closed or different request is distinct from standalone verification.
+        return _current.get()
+
+    def _active_scope(self) -> _Scope | None:
+        state = self._ambient_scope()
+        if state is not None and state.auth is self and not state.ended:
+            return state
+        return None
+
     def _state(self, request: Request) -> _Scope:
-        state = _current.get()
-        if (
-            state is None
-            or state.ended
-            or state.auth is not self
-            or state.scope is not request.scope
-        ):
+        state = self._active_scope()
+        if state is None or state.scope is not request.scope:
             raise Forbidden(
                 "employee_scope_required", "Expected the current HTTP request and entry"
             )
@@ -185,23 +257,24 @@ class Auth:
         async with state.lock:
             self._state(request)
             if state.actor is None:
-                state.require_open()
-                try:
-                    proof = await self._provider.authenticate(request)
-                except CookieRecoveryRequired as exc:
-                    state.require_open()
-                    state.recovery_cookie = exc.response_cookie
-                    raise
-                state.require_open()
-                if proof.user.authority != self._authority:
-                    raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
-                state.actor = EmployeeActor(
-                    proof.user, proof.binding, proof.expires_at, proof.owner_check
-                )
-                state.set_cookie = proof.set_cookie
-                state.cookie_session = proof.cookie_session
-                state.recovery_cookie = proof.clear_recovery
+                with state.verification():
+                    try:
+                        proof = await self._provider.authenticate(request)
+                    except CookieRecoveryRequired as exc:
+                        state.require_open()
+                        state.recovery_cookie = exc.response_cookie
+                        raise
+                    self._admit(state, proof)
             return self.current_actor(request).user
+
+    def _admit(self, state: _Scope, proof: VerifiedEmployee) -> None:
+        state.require_open()
+        if proof.user.authority != self._authority:
+            raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
+        state.actor = EmployeeActor(proof.user, proof.binding, proof.expires_at, proof.owner_check)
+        state.set_cookie = proof.set_cookie
+        state.cookie_session = proof.cookie_session
+        state.recovery_cookie = proof.clear_recovery
 
     def current_cookie_session(self, request: Request) -> CookieSession:
         """Read the checked browser session only while its employee proof is current."""

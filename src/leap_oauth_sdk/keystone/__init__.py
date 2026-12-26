@@ -1,6 +1,7 @@
-"""受信 Keystone 网关后的员工身份入口。"""
+"""Keystone gateway and standalone web entry points."""
 
 from .gateway import KeystoneAuth
 from .identity import KeystoneUser
+from .web import KeystoneWeb
 
-__all__ = ["KeystoneAuth", "KeystoneUser"]
+__all__ = ["KeystoneAuth", "KeystoneUser", "KeystoneWeb"]

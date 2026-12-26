@@ -19,10 +19,14 @@ from .cookie_session import (
     CookieSession,
     CookieSessionManager,
 )
+from .delegation import DelegatedToken, DelegationClient
+from .device import DeviceClient, DeviceStart
 from .directory import Candidate, DirectoryDepartment, GrantTarget, LookupResult, SearchPage
+from .eligibility import EligibilityClient, EligibilityResult, EntitlementProbeDescriptor
 from .employee import EmployeeProvider, User, VerifiedEmployee
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .facade import Auth, EmployeeActor, EmployeeDirectory
+from .mcp import MCPBinding
 from .members import (
     JsonFileMemberStore,
     Member,
@@ -43,14 +47,24 @@ from .principals import (
     PrincipalStatus,
 )
 from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider
+from .resource import (
+    DelegatedActor,
+    EntitlementProbe,
+    Resource,
+    ResourceBrowserVerifier,
+    ResourceProvider,
+    SakamotoResourceProvider,
+    ServiceActor,
+)
 from .tokens import (
     AccessTokenContext,
     AccessTokenVerifier,
     RegisteredClaimsPolicy,
     VerifiedTokenClaims,
 )
+from .web import WebAuth, WebSession
 
-__version__ = "0.6.0.dev4"
+__version__ = "0.6.0.dev5"
 
 
 def static_dir() -> Path:
@@ -76,10 +90,19 @@ __all__ = [
     "CookieResolution",
     "CookieSession",
     "CookieSessionManager",
+    "DelegatedActor",
+    "DelegatedToken",
+    "DelegationClient",
+    "DeviceClient",
+    "DeviceStart",
     "DirectoryDepartment",
+    "EligibilityClient",
+    "EligibilityResult",
     "EmployeeActor",
     "EmployeeDirectory",
     "EmployeeProvider",
+    "EntitlementProbe",
+    "EntitlementProbeDescriptor",
     "Forbidden",
     "GrantTarget",
     "InvalidResponse",
@@ -88,6 +111,7 @@ __all__ = [
     "LeapAuthConfig",
     "LogoutScope",
     "LookupResult",
+    "MCPBinding",
     "Member",
     "MemberChange",
     "MemberError",
@@ -103,13 +127,20 @@ __all__ = [
     "PrincipalStatus",
     "ReauthRequired",
     "RegisteredClaimsPolicy",
+    "Resource",
+    "ResourceBrowserVerifier",
+    "ResourceProvider",
     "Retryable",
     "SakamotoProvider",
+    "SakamotoResourceProvider",
     "SearchPage",
+    "ServiceActor",
     "StoredMembers",
     "User",
     "VerifiedEmployee",
     "VerifiedTokenClaims",
+    "WebAuth",
+    "WebSession",
     "__version__",
     "classify_response",
     "static_dir",

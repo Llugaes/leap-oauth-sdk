@@ -54,6 +54,14 @@ def decode_user(encoded: bytes, app_id: str) -> KeystoneUser:
         # 回编码同时排除填充、非 URL 字母表、被解码器忽略的字符及非规范尾位。
         if base64.urlsafe_b64encode(raw).rstrip(b"=") != encoded:
             raise ValueError("non-canonical encoding")
+        return parse_profile(raw, app_id)
+    except (ValueError, RecursionError):
+        raise InvalidResponse("keystone_invalid_user", "Invalid gateway user header") from None
+
+
+def parse_profile(raw: bytes, app_id: str) -> KeystoneUser:
+    """The standalone userinfo endpoint and gateway carry the same profile fields."""
+    try:
         data = json.loads(
             raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant
         )
@@ -70,4 +78,4 @@ def decode_user(encoded: bytes, app_id: str) -> KeystoneUser:
             avatar=_text(fields.get("avatar")),
         )
     except (ValueError, RecursionError):
-        raise InvalidResponse("keystone_invalid_user", "Invalid gateway user header") from None
+        raise InvalidResponse("keystone_invalid_user", "Invalid employee profile") from None

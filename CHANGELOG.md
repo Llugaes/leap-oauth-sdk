@@ -1,5 +1,14 @@
 # 版本记录
 
+## 0.6.0.dev5
+
+- 整合 dev3、dev4 的员工入口和目录能力。现有浏览器、Cookie、机器验票、目录及 JavaScript 接口继续可用。
+- `WebAuth` 复用已有 Sakamoto 配置处理登录、回调、授权状态校验、续期与退出。既有会话格式及本地权限由调用方保持。
+- `Resource` 和可选的 `MCPBinding` 支持 HTTP、MCP 1.x 与 2.x，按请求验证员工、受托调用和机器身份，区分安装资格。请求结束、凭据改变或到期后拒绝复用证明。
+- 增加 `DeviceClient`、`DelegationClient` 和 `EligibilityClient`，支持设备会话、目标受限换票、委托来源与身份校验、按包探测资格。
+- 通过 `leap_oauth_sdk.keystone.KeystoneWeb` 按需使用独立的授权码登录，应用保管一次性授权状态和本站会话。已有网关模式继续使用 `KeystoneAuth`。
+- SDK 的运行依赖保持原有范围，MCP 应用沿用自己的框架版本。升级前请按 [接入说明](README.md) 核对受众、客户端及请求绑定。
+
 ## 0.6.0.dev4（候选）
 
 - Cookie 会话支持应用自定义读写、续期条件、浏览器 SID 绑定及本地期限上限。通过 `Auth.current_cookie_session(request)` 读取本次已核验的会话。

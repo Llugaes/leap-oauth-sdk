@@ -175,6 +175,10 @@ class NativeAccessTokenVerifier:
     def expected_feishu_tenant(self) -> str:
         return self._tenant
 
+    @property
+    def required_purpose(self) -> str:
+        return self._purpose
+
     def is_platform_owner(self, identity: object) -> bool:
         """Read a capability only from this resource's already verified identity.
 

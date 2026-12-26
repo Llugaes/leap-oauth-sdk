@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
+from ._bearer import extract_token
 from .browser import BrowserSSO
 from .cookie_session import CookieRecoveryRequired, CookieResolution, CookieSessionManager
 from .directory import SakamotoDirectory
@@ -36,13 +37,10 @@ class KeystoneProvider:
         return VerifiedEmployee(user)
 
 
-def _bearer(request: Request) -> str:
-    headers = cast(list[tuple[bytes, bytes]], request.scope.get("headers", ()))
-    values = [value for key, value in headers if key.lower() == b"authorization"]
-    if len(values) == 1:
-        scheme, _, token = values[0].partition(b" ")
-        if scheme.lower() == b"bearer" and token and token.isascii() and token.split() == [token]:
-            return token.decode("ascii")
+def bearer_token(request: Request) -> str:
+    token = extract_token(request.scope)
+    if token is not None:
+        return token
     raise ReauthRequired("employee_bearer_required", "Expected a single employee bearer token")
 
 
@@ -107,6 +105,25 @@ class BrowserCookie:
         return cookie
 
 
+def native_user(authority: str, identity: NativeIdentity) -> User:
+    try:
+        return User(authority, identity.person_key, identity.display.name, identity.display.email)
+    except ValueError as exc:
+        raise InvalidResponse("employee_account_invalid", "Invalid employee account") from exc
+
+
+def require_direct(identity: NativeIdentity, *, client_id: str | None = None) -> None:
+    if (
+        (client_id is not None and identity.client_id != client_id)
+        or identity.purpose != "access"
+        or identity.source.get("channel") != "feishu_oauth"
+        or identity.source.get("exchange_channel") is not None
+        or identity.actor is not None
+        or "parent_jti" in identity.raw_claims
+    ):
+        raise Forbidden("direct_employee_required", "Direct employee identity required")
+
+
 class SakamotoProvider:
     """Direct employees only. The configured input determines session checking, never the caller."""
 
@@ -157,7 +174,7 @@ class SakamotoProvider:
             try:
                 resolved = await source.resolve(request)
             except CookieRecoveryRequired as exc:
-                self._require_direct(exc.context)
+                require_direct(exc.context, client_id=self._client_id)
                 exc.response_cookie = source.recovery_cookie(exc.recovery, exc.max_age)
                 raise
             session = resolved.session
@@ -167,20 +184,15 @@ class SakamotoProvider:
             sign_in_expiry = resolved.session.auth_expires_at
             cookie = source.response_cookie(resolved)
         elif isinstance(source, BrowserSSO):
-            identity = await source.check_session_async(_bearer(request))
+            identity = await source.check_session_async(bearer_token(request))
         else:
-            identity = await source.verify_async(_bearer(request))
+            identity = await source.verify_async(bearer_token(request))
             if "browser_sid" in identity.raw_claims:
                 raise Forbidden(
                     "browser_check_required", "Browser sessions require an online check"
                 )
-        self._require_direct(identity)
-        try:
-            user = User(
-                self.authority, identity.person_key, identity.display.name, identity.display.email
-            )
-        except ValueError as exc:
-            raise InvalidResponse("employee_account_invalid", "Invalid employee account") from exc
+        require_direct(identity, client_id=self._client_id)
+        user = native_user(self.authority, identity)
         expires_at = identity.expires_at
         if sign_in_expiry is not None:
             expires_at = min(expires_at, sign_in_expiry)
@@ -193,14 +205,3 @@ class SakamotoProvider:
             cookie_session=session,
             clear_recovery=clear_recovery,
         )
-
-    def _require_direct(self, identity: NativeIdentity) -> None:
-        if (
-            identity.client_id != self._client_id
-            or identity.purpose != "access"
-            or identity.source.get("channel") != "feishu_oauth"
-            or identity.source.get("exchange_channel") is not None
-            or identity.actor is not None
-            or "parent_jti" in identity.raw_claims
-        ):
-            raise Forbidden("direct_employee_required", "Direct employee identity required")

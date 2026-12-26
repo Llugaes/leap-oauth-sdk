@@ -12,6 +12,7 @@ class OAuthSDKError(Exception):
     """Base class. Prefer catching one of the four categories below."""
 
     status: int = 500
+    upstream_status: int | None = None
     retryable: bool = False
 
     def __init__(self, code: str, message: str) -> None:

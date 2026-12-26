@@ -2,6 +2,15 @@ name: Publish to PyPI
 
 on:
   workflow_dispatch:
+    inputs:
+      wheel_sha256:
+        description: SHA-256 of the tested Linux wheel
+        type: string
+        required: false
+      sdist_sha256:
+        description: SHA-256 of the tested source archive
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -20,5 +29,22 @@ jobs:
         with:
           node-version: "22"
       - run: bash scripts/check.sh
+      - name: Compare release artifacts with tested builds
+        env:
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
+        run: |
+          python - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          import os
+
+          for pattern, key in (("*.whl", "WHEEL_SHA256"), ("*.tar.gz", "SDIST_SHA256")):
+              artifact, = Path("dist").glob(pattern)
+              digest = sha256(artifact.read_bytes()).hexdigest()
+              print(artifact.name, digest)
+              if os.environ[key] and digest != os.environ[key].lower():
+                  raise SystemExit(f"Unexpected digest for {artifact.name}")
+          PY
       - name: Publish
         uses: pypa/gh-action-pypi-publish@release/v1
