@@ -89,6 +89,10 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 
 在部署信任中显式设置 `SharedTrust(..., central_owners=True)` 后，`runtime.roles(user, platform_owner=...)` 的中央 Owner 仅来自当前验签名单。名单不可用或移除该员工时，旧平台标志不会恢复权限。本地 Owner、应用 Owner 和开发者规则继续独立生效。默认不启用以保留旧客户端行为。`runtime.is_central_owner(user, platform_owner=...)` 只检查中央身份，调用者须先验证本人身份。
 
+受保护的中央 Owner 名单页可使用 `runtime.central_owner_accounts(reader, authority=authority)` 或异步的 `await runtime.central_owner_accounts_async(reader, authority=authority)`。`reader` 为 `DirectoryClient`，authority 必须是精确的 `issuer/feishu/tenant`。响应的版本、租户账号摘要及可选旧 issuer 别名必须与当前验签 v2 名单一致。接口仅用于展示，错误抛出 `OAuthSDKError`，不得用于授权。
+
+成员权限变更前，在业务写锁之外调用 `runtime.refresh_roles_for_write()`，成功后在业务写锁内重新判断现有授权。启用中央 Owner 时必须读取并应用新鲜且已生效的 v2 名单，读取失败、签名冲突或回退时抛出 `Retryable`。未启用中央 Owner 时该方法不执行任何操作。异步应用可通过线程调用此同步方法。
+
 原生票先用业务配置的 `NativeAccessTokenVerifier` 验证，再把得到的 `NativeIdentity` 传给 `runtime.is_native_owner(identity, platform_owner=...)`。接口只接受本人 access 票。`runtime.is_native_owner_probe(identity, platform_owner=...)` 只用于受托资格探测，要求签发的 `sakamoto_platform_owner_probe` 为真，不能授权业务访问。两者均按当前名单重新判断，不应缓存授权结果。默认按精确 `issuer/feishu/tenant` 与人员键匹配。对已确认的单租户旧 `issuer` 名单，可显式设置 `single_tenant_authority` 为完整的 `issuer/feishu/tenant`，并仅允许业务验票器接收该租户。
 
 #### 长期角色名单

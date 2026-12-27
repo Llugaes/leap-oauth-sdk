@@ -17,11 +17,17 @@ from typing import Any, cast
 from weakref import WeakKeyDictionary
 
 from .employee import User
-from .errors import ConfigurationError, Retryable
+from .errors import ConfigurationError, InvalidResponse, Retryable
 from .keystone.middleware import ASGIApp
-from .native import NATIVE_TOKEN_VERSION, NativeIdentity, parse_person_key
+from .native import (
+    NATIVE_TOKEN_VERSION,
+    DirectoryClient,
+    NativeIdentity,
+    parse_person_key,
+    valid_user_id,
+)
 from .public_config import PublicConfig, Schedule
-from .shared import Roles, SharedState, SharedTrust, resolve_roles
+from .shared import RolePolicyV2, Roles, SharedState, SharedTrust, resolve_roles, role_key
 
 _LOG = logging.getLogger(__name__)
 _NAME = re.compile(r"[a-z][a-z0-9._-]{0,79}")
@@ -230,6 +236,100 @@ class AppRuntime:
     def is_central_owner(self, user: User, *, platform_owner: bool = False) -> bool:
         """Resolve central membership for an already authenticated employee."""
         return self.roles(user, platform_owner=platform_owner).central_owner
+
+    def refresh_roles_for_write(self) -> None:
+        """Require a fresh active central roster before a privileged membership write."""
+        shared = self._shared
+        if shared is None or not shared.trust.central_owners:
+            return
+        shared.refresh_roles_for_write()
+        if self._shared is not shared:
+            raise Retryable("auth_roles_unavailable", "Central owner roster is unavailable")
+
+    def _owner_accounts_policy(
+        self, reader: DirectoryClient, authority: str
+    ) -> tuple[SharedState, RolePolicyV2]:
+        if not isinstance(cast(object, reader), DirectoryClient) or not isinstance(
+            cast(object, authority), str
+        ):
+            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory configuration")
+        prefix = reader.config.issuer.rstrip("/") + "/feishu/"
+        tenant = authority.removeprefix(prefix)
+        if (
+            not authority.startswith(prefix)
+            or not valid_user_id(tenant)
+            or any(char in tenant for char in "/?#")
+        ):
+            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory authority")
+        shared = self._shared
+        if shared is None or not shared.trust.central_owners or shared.trust.roles_version != 2:
+            raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
+        self.snapshot()
+        if self._shared is not shared:
+            raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
+        policy = shared.policy()
+        if not isinstance(policy, RolePolicyV2):
+            raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
+        return shared, policy
+
+    def _owner_accounts_result(
+        self,
+        reader: DirectoryClient,
+        authority: str,
+        shared: SharedState,
+        policy: RolePolicyV2,
+        payload: dict[str, Any],
+    ) -> frozenset[str]:
+        accounts = payload.get("accounts")
+        revision = payload.get("revision")
+        if (
+            payload.keys() != {"revision", "authority", "accounts"}
+            or type(revision) is not int
+            or revision <= 0
+            or payload.get("authority") != authority
+            or not isinstance(accounts, list)
+            or not accounts
+        ):
+            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory response")
+        try:
+            entries = cast(list[object], accounts)
+            if not all(isinstance(account, str) for account in entries):
+                raise ValueError("Invalid account")
+            persons = cast(list[str], entries)
+            for account in persons:
+                parse_person_key(account)
+            unique = frozenset(persons)
+        except (ValueError, TypeError) as exc:
+            raise InvalidResponse(
+                "owner_accounts_invalid", "Invalid owner directory response"
+            ) from exc
+        if len(unique) != len(persons):
+            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory response")
+        required = frozenset(role_key(User(authority, account)) for account in unique)
+        aliases = frozenset(role_key(User(reader.config.issuer, account)) for account in unique)
+        if (
+            revision != policy.revision
+            or not required <= policy.owners
+            or not policy.owners <= required | aliases
+        ):
+            raise Retryable("owner_accounts_mismatch", "Owner directory and signed roster differ")
+        if self._shared is not shared or shared.policy() != policy:
+            raise Retryable("owner_accounts_mismatch", "Owner directory and signed roster differ")
+        return unique
+
+    def central_owner_accounts(self, reader: DirectoryClient, *, authority: str) -> frozenset[str]:
+        """Read verified owner accounts for a protected display; never use as authorization."""
+        shared, policy = self._owner_accounts_policy(reader, authority)
+        payload = reader._send("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
+        return self._owner_accounts_result(reader, authority, shared, policy, payload)
+
+    async def central_owner_accounts_async(
+        self, reader: DirectoryClient, *, authority: str
+    ) -> frozenset[str]:
+        """Asynchronously read verified owner accounts for a protected display."""
+        shared, policy = self._owner_accounts_policy(reader, authority)
+        payload = await reader._send_async("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
+        return self._owner_accounts_result(reader, authority, shared, policy, payload)
 
     def _native_roster_owner(self, identity: NativeIdentity) -> bool:
         authority = f"{identity.issuer.rstrip('/')}/feishu/{identity.feishu_tenant}"

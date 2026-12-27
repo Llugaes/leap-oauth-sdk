@@ -268,6 +268,7 @@ class _RolesV2Schedule:
     latest: RolePolicyV2
     checked: int
     max_stale: int | None
+    remote: bool = False
 
     @property
     def revision(self) -> int:
@@ -293,8 +294,8 @@ class _RolesV2Source(SignedFeed[RolePolicyV2]):
         return verify_roles_v2(data, self.public_key, app=app, now=now)
 
     def read(self, app: str, check: Callable[[str], None], *, force: bool) -> _RolesV2Schedule:
-        current, latest, checked, _ = self._load(app, check, force=force, cache_only=False)
-        return _RolesV2Schedule(current, latest, checked, self.max_stale)
+        current, latest, checked, remote = self._load(app, check, force=force, cache_only=False)
+        return _RolesV2Schedule(current, latest, checked, self.max_stale, remote)
 
     def read_cached(self, app: str) -> _RolesV2Schedule:
         current, latest, checked, _ = self._load(app, lambda _: None, force=False, cache_only=True)
@@ -329,19 +330,7 @@ class SharedState:
             with self._lock:
                 if isinstance(source, _RolesV2Source):
                     assert isinstance(schedule, _RolesV2Schedule)
-                    current_v2 = self._roles_v2
-                    if current_v2 and (
-                        schedule.revision < current_v2.revision
-                        or (
-                            schedule.revision == current_v2.revision
-                            and (
-                                schedule.latest != current_v2.latest
-                                or schedule.checked < current_v2.checked
-                            )
-                        )
-                    ):
-                        continue
-                    self._roles_v2 = schedule
+                    self._accept_roles_v2(schedule)
                     continue
                 assert isinstance(schedule, Schedule)
                 current = self._schedules.get(source)
@@ -351,6 +340,42 @@ class SharedState:
                 ):
                     continue
                 self._schedules[source] = schedule
+
+    def _accept_roles_v2(self, schedule: _RolesV2Schedule) -> bool:
+        # Caller holds _lock; concurrent pollers cannot replace a newer schedule.
+        current = self._roles_v2
+        if current and (
+            schedule.revision < current.revision
+            or (
+                schedule.revision == current.revision
+                and (schedule.latest != current.latest or schedule.checked < current.checked)
+            )
+        ):
+            return False
+        self._roles_v2 = schedule
+        return True
+
+    def refresh_roles_for_write(self) -> None:
+        if not self.trust.central_owners:
+            return
+        if not isinstance(self.roster, _RolesV2Source):
+            raise Retryable("auth_roles_unavailable", "Central owner roster is unavailable")
+        try:
+            schedule = self.roster.read(self.app, self._check, force=True)
+            if not schedule.remote or schedule.active(int(time.time())) != schedule.latest:
+                raise Retryable("auth_roles_unavailable", "Fresh active role policy is unavailable")
+            with self._lock:
+                if schedule.latest.revision < self._roles_v2_floor or not self._accept_roles_v2(
+                    schedule
+                ):
+                    raise Retryable(
+                        "auth_roles_unavailable", "Fresh active role policy is unavailable"
+                    )
+                self._roles_v2_floor = schedule.latest.revision
+        except ConfigurationError as exc:
+            raise Retryable(
+                "auth_roles_unavailable", "Fresh active role policy is unavailable"
+            ) from exc
 
     @staticmethod
     def _check(provider: str) -> None:
