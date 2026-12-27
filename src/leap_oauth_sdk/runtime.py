@@ -314,6 +314,7 @@ class AppRuntime:
             or not actor.get("parent_aud")
             or not actor.get("parent_jti")
             or "sakamoto_platform_owner" in identity.raw_claims
+            or identity.raw_claims.get("sakamoto_platform_owner_probe") is not True
         ):
             return False
         if self._shared and self._shared.trust.central_owners:

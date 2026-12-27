@@ -2,7 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 
-from leap_oauth_sdk import User, role_key
+import pytest
+
+from leap_oauth_sdk import ReauthRequired, User, role_key
 
 from .test_platform_owner import native
 from .test_platform_owner_probe import probe
@@ -120,3 +122,33 @@ def test_delegated_access_and_malformed_probe_cannot_authorize(setup, key):
     assert not rt.is_native_owner(
         replace(direct, not_before=direct.expires_at), platform_owner=True
     )
+
+
+def test_probe_requires_signed_true_and_current_roster(setup, key, monkeypatch):
+    trust, _, _, write, clock, _ = setup
+    clock[0] = int(datetime.now(UTC).timestamp())
+    verifier, signed_probe = probe(key)
+    authority = f"{signed_probe.issuer.rstrip('/')}/feishu/{signed_probe.feishu_tenant}"
+    write(2, owners=[role_key(User(authority, signed_probe.person_key))])
+    rt = runtime(replace(trust, central_owners=True))
+    assert rt.is_native_owner_probe(signed_probe)
+    for value in (False, None, 1, "true"):
+        _, other = probe(key, sakamoto_platform_owner_probe=value)
+        assert not rt.is_native_owner_probe(other, platform_owner=True)
+    claims = dict(signed_probe.raw_claims)
+    claims.pop("sakamoto_platform_owner_probe")
+    missing = verifier.verify(key.sign(claims, typ="at+jwt"))
+    assert not rt.is_native_owner_probe(missing, platform_owner=True)
+    with monkeypatch.context() as expired:
+        expired.setattr("leap_oauth_sdk.runtime.time.time", lambda: signed_probe.expires_at)
+        assert not rt.is_native_owner_probe(signed_probe, platform_owner=True)
+    write(3, owners=[])
+    rt.refresh()
+    assert not rt.is_native_owner_probe(signed_probe, platform_owner=True)
+
+
+def test_native_single_audience_contract(key):
+    _, identity = native(key)
+    assert identity.raw_claims["aud"] == identity.audience
+    with pytest.raises(ReauthRequired):
+        native(key, aud=[identity.audience])
