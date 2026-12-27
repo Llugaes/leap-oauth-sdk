@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前预发行版为 **`0.6.0.dev6`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前候选版本为 **`0.6.0.dev7`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -27,10 +27,74 @@
 从 PyPI 安装指定版本。
 
 ```bash
-uv add 'leap-oauth-sdk==0.6.0.dev6'
+uv add 'leap-oauth-sdk==0.6.0.dev7'
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
+
+## 按应用选择鉴权来源
+
+默认使用 Sakamoto，沿用现有会话、登录路由、角色主键和刷新机制。旧的 `Auth(provider)`、`WebAuth`、`Resource` 等入口仍可独立使用。要启用按应用切换，先把原来的装配移到 SDK 的动态入口。
+
+```python
+from leap_oauth_sdk import Auth, SakamotoProvider
+
+# sso、reader 和账号来源沿用现有注册信息
+local = Auth(SakamotoProvider(sso, authority="employees-v2", directory=reader))
+auth = Auth.for_app("example", default=local)
+app.add_middleware(auth.middleware)
+
+async def me(request):
+    employee = await auth.require_employee(request)
+    return employee.user
+
+async def select_member(request, query):
+    return await auth.directory.search(request, query=query)
+```
+
+`Auth.for_app` 使用已登记的 `auth.entry` 工厂，工厂返回一个 `Auth` 或 `Resource`。可用 `require_actor` 取得调用方，在员工路由使用 `require_employee`。业务仍应核对当前角色、目标和数据范围。只在请求期使用证明，授权写入前使用 `require_current()`。更换账号来源或账号格式时，先按可信对应关系核对并迁移存量角色与下游绑定。
+
+### 本地 Provider
+
+使用 `for_app(name, requires=(... ,))` 登记应用实际需要的操作。对状态对象使用 `runtime.bind("web.stored", StoredSite, settings, ...).current()` 或 `runtime.bind("web.bearer", BearerSite, settings).current()`，两个类型来自 `leap_oauth_sdk.sites`。对无状态操作使用 `runtime.call(operation, default, *args, **kwargs)`。SDK 只将参数传给选定的实现，未登记的操作会被拒绝。用 `runtime.middleware` 绑定整个 HTTP 请求，定时任务和客户端用 `with runtime.pin():` 包住一次操作。已在 `ApplicationAuth` 中绑定的请求无需再次包裹。
+
+适配包在本机声明入口，包内工厂按应用名返回 `Provider("company", {"auth.entry": build_auth})`。这里的 `build_auth` 是已绑定本地配置、无参数、返回完整认证对象的函数。也可以由部署初始化代码调用 `runtime.configure(source, providers=(provider,))`。同一应用只启用清单当前选中的来源。凭据、配置公钥和适配代码由部署管理。
+
+```toml
+[project.entry-points."leap_oauth_sdk.providers"]
+company = "installed_provider:build_for_app"
+```
+
+### 公共配置
+
+把以下字段写入 JSON。时间使用 UTC Unix 秒，应用名精确匹配，版本支持 `X.Y.Z` 和 `X.Y.Z.devN`。先发布当前来源的有效清单，确认所有实例能读取它，再提高 revision 并设置新的来源和生效时间。
+
+```json
+{
+  "revision": 1,
+  "apps": ["example"],
+  "provider": "sakamoto",
+  "minimum_sdk_version": "0.6.0.dev7",
+  "effective_at": 1800000000,
+  "expires_at": 1800604800
+}
+```
+
+在签发端使用 Ed25519 PEM 私钥和新的输出文件名。将命令打印的公钥单独部署给应用，发布生成的紧凑 JWS 原始字节。后续每次变更都使用更高版本，包括切回原来源。
+
+```sh
+python -m leap_oauth_sdk.sign_manifest provider.json --key signing.pem --out selection.jws
+```
+
+| 部署项 | 用途 |
+| --- | --- |
+| `LEAP_AUTH_MANIFEST` | 固定 HTTPS 对象地址或本机绝对文件路径 |
+| `LEAP_AUTH_PUBLIC_KEY` | 受信 Ed25519 公钥的 64 位十六进制文本 |
+| `LEAP_AUTH_PROVIDERS` | 逗号分隔的已安装插件名。内置 Sakamoto 始终可选 |
+| `LEAP_AUTH_CACHE_DIR` | 本地可写持久目录，默认 `~/.cache/leap-auth`。不同环境使用各自公钥和目录 |
+| `LEAP_AUTH_POLL_SECONDS` | 默认 300 秒。0 表示只在启动或显式刷新时读取 |
+
+首次加载时读取受信配置，短进程复用时限内的本地缓存，长进程后台轮询。显式 `runtime.refresh()` 后可检查 `runtime.snapshot().name` 和 `.revision`。缓存按公钥和应用隔离，每次从磁盘加载都重新验签。临时断网、错误签名、未知来源、能力不齐、修订号回退或同号异文会保留仍然有效的上次配置。配置过期且没有有效替代时拒绝认证，HTTP 中间件返回 503，保留用户凭据。计划切换要给各实例预留更新窗口，监控实际生效版本。新来源的会话、账号数据和跨服务调用需在隔离环境验收。
 
 ## 统一员工入口
 

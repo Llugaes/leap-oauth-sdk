@@ -25,6 +25,7 @@ from .errors import (
     Retryable,
 )
 from .keystone.middleware import ASGIApp
+from .runtime import AppRuntime, for_app
 
 if TYPE_CHECKING:
     from .resource import VerifiedResource
@@ -210,6 +211,18 @@ def _with_refresh(
 class Auth:
     """Bind exactly one provider at startup. Install middleware once per ASGI application."""
 
+    @staticmethod
+    def for_app(app: str, *, default: Auth | None = None) -> ApplicationAuth:
+        """Route an existing entry or a locally registered auth.entry factory."""
+        runtime = for_app(app)
+
+        def local() -> Auth:
+            if default is None:
+                raise ConfigurationError("A local employee entry is required for Sakamoto")
+            return default
+
+        return ApplicationAuth(runtime, runtime.bind("auth.entry", local).current)
+
     def __init__(self, provider: EmployeeProvider) -> None:
         directory: EmployeeDirectory | None = getattr(provider, "directory", None)
         validate_setting(provider.authority, "authority")
@@ -360,6 +373,44 @@ class Auth:
             raise ReauthRequired("employee_required", "Authenticate this request first")
         actor.require_current()
         return actor
+
+
+class ApplicationAuth:
+    """Dynamic HTTP entry. A request keeps its original Auth instance through completion."""
+
+    def __init__(self, runtime: AppRuntime, select: Callable[[], Auth]) -> None:
+        self.runtime = runtime
+        self._select = select
+
+    def middleware(self, app: ASGIApp) -> ASGIApp:
+        async def wrapped(scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await app(scope, receive, send)
+                return
+            await self._select().middleware(app)(scope, receive, send)
+
+        return self.runtime.middleware(wrapped)
+
+    @property
+    def directory(self) -> Directory:
+        return self._select().directory
+
+    async def require_employee(self, request: Request) -> EmployeeActor:
+        return await self._select().require_employee(request)
+
+    async def require_user(self, request: Request) -> User:
+        return (await self.require_employee(request)).user
+
+    def current_actor(self, request: Request) -> EmployeeActor:
+        return self._select().current_actor(request)
+
+    async def require_actor(self, request: Request) -> EmployeeActor | ResourceActor:
+        from .resource import Resource
+
+        entry = self._select()
+        if isinstance(entry, Resource):
+            return await entry.require_actor(request)
+        return await entry.require_employee(request)
 
 
 class Directory:

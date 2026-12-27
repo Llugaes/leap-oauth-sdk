@@ -1,4 +1,4 @@
-"""Explicit configuration. The SDK never reads environment variables or ships default hosts."""
+"""Explicit client configuration, independent of optional provider discovery."""
 
 from __future__ import annotations
 

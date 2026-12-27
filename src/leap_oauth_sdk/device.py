@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -44,6 +45,47 @@ class DeviceStart:
     verification_uri: str
     expires_in: int
     interval: int = 5
+
+
+def validate_device_start(start: DeviceStart) -> DeviceStart:
+    """Reject non-web destinations before a client launches authorization."""
+    try:
+        url = urlsplit(start.verification_uri)
+        if (
+            url.scheme in {"https", "http"}
+            and url.hostname
+            and url.username is None
+            and url.password is None
+            and not any(ord(char) < 32 for char in start.verification_uri)
+        ):
+            return start
+    except ValueError:
+        pass
+    raise InvalidResponse("response_invalid", "device verification URL is invalid")
+
+
+def access_token(payload: Mapping[str, Any]) -> str:
+    value = payload.get("access_token")
+    token = cast(Mapping[str, Any], value).get("token") if isinstance(value, Mapping) else value
+    if not isinstance(token, str) or not token:
+        raise InvalidResponse("response_invalid", "access token is missing")
+    return token
+
+
+def wait_for_device(
+    start: DeviceStart,
+    poll: Callable[[DeviceStart], Mapping[str, Any] | None],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Mapping[str, Any]:
+    deadline = monotonic() + max(1, start.expires_in)
+    while monotonic() < deadline:
+        response = poll(start)
+        if response is not None:
+            return response
+        sleep(max(1, start.interval))
+    raise ReauthRequired("device_expired", "device flow expired")
 
 
 class DeviceClient(SakamotoHTTP):
@@ -117,7 +159,7 @@ class DeviceClient(SakamotoHTTP):
             return None
         if status != "authorized":
             raise InvalidResponse("response_invalid", "device poll response has an invalid status")
-        _validate_contract(response, self.identity_contract)
+        validate_device_contract(response, self.identity_contract)
         return response
 
     def wait(
@@ -127,13 +169,7 @@ class DeviceClient(SakamotoHTTP):
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> Mapping[str, Any]:
-        deadline = monotonic() + max(1, start.expires_in)
-        while monotonic() < deadline:
-            response = self.poll(start)
-            if response is not None:
-                return response
-            sleep(max(1, start.interval))
-        raise ReauthRequired("device_expired", "device flow expired")
+        return wait_for_device(start, self.poll, sleep=sleep, monotonic=monotonic)
 
     def upgrade(self, token: str, *, audience: str | None = None) -> Mapping[str, Any]:
         if self.identity_contract != "principal_v1":
@@ -155,12 +191,12 @@ class DeviceClient(SakamotoHTTP):
         refresh_token: str,
         endpoint: str | None = None,
     ) -> Mapping[str, Any]:
-        path = endpoint or self.device_path + "/refresh"
+        path = endpoint if endpoint is not None else self.device_path + "/refresh"
         _validate_root_path(path, ROOT_REFRESH_PATHS, "refresh")
         response = self._request_sync(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
         )
-        _validate_contract(response, self.identity_contract)
+        validate_device_contract(response, self.identity_contract)
         _validate_root_binding(response, client_id)
         return response
 
@@ -171,7 +207,7 @@ class DeviceClient(SakamotoHTTP):
         refresh_token: str,
         endpoint: str | None = None,
     ) -> Mapping[str, Any]:
-        path = endpoint or self.device_path + "/session/revoke"
+        path = endpoint if endpoint is not None else self.device_path + "/session/revoke"
         _validate_root_path(path, ROOT_REVOKE_PATHS, "revoke")
         response = self._request_sync(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
@@ -184,16 +220,7 @@ class DeviceClient(SakamotoHTTP):
         return response
 
     def exchange_access_token(self, payload: Mapping[str, Any]) -> str:
-        value = payload.get("access_token")
-        if isinstance(value, Mapping):
-            token_value: Any = cast(Mapping[str, Any], value).get("token")
-        elif isinstance(value, str):
-            token_value = value
-        else:
-            token_value = None
-        if not isinstance(token_value, str) or not token_value:
-            raise InvalidResponse("response_invalid", "access token is missing")
-        return token_value
+        return access_token(payload)
 
     async def start_async(
         self, *, audience: str | None = None, renewable_session: bool = False
@@ -232,25 +259,25 @@ class DeviceClient(SakamotoHTTP):
             return None
         if status != "authorized":
             raise InvalidResponse("response_invalid", "device poll response has an invalid status")
-        _validate_contract(response, self.identity_contract)
+        validate_device_contract(response, self.identity_contract)
         return response
 
     async def refresh_async(
         self, *, client_id: str, refresh_token: str, endpoint: str | None = None
     ) -> Mapping[str, Any]:
-        path = endpoint or self.device_path + "/refresh"
+        path = endpoint if endpoint is not None else self.device_path + "/refresh"
         _validate_root_path(path, ROOT_REFRESH_PATHS, "refresh")
         response = await self._request_async(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
         )
-        _validate_contract(response, self.identity_contract)
+        validate_device_contract(response, self.identity_contract)
         _validate_root_binding(response, client_id)
         return response
 
     async def revoke_async(
         self, *, client_id: str, refresh_token: str, endpoint: str | None = None
     ) -> Mapping[str, Any]:
-        path = endpoint or self.device_path + "/session/revoke"
+        path = endpoint if endpoint is not None else self.device_path + "/session/revoke"
         _validate_root_path(path, ROOT_REVOKE_PATHS, "revoke")
         response = await self._request_async(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
@@ -317,7 +344,7 @@ def _device_start(response: Mapping[str, Any]) -> DeviceStart:
         raise InvalidResponse("response_invalid", "device response is incomplete") from exc
 
 
-def _validate_contract(response: Mapping[str, Any], expected: str) -> None:
+def validate_device_contract(response: Mapping[str, Any], expected: str) -> None:
     contract = response.get("identity_contract", "principal_v1")
     if contract != expected:
         error = ReauthRequired("identity_contract_mismatch", "root identity contract mismatch")

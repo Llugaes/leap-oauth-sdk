@@ -33,7 +33,7 @@ from .errors import (
     ReauthRequired,
     Retryable,
 )
-from .facade import Auth, EmployeeActor, EmployeeDirectory
+from .facade import ApplicationAuth, Auth, EmployeeActor, EmployeeDirectory
 from .mcp import MCPBinding
 from .members import (
     JsonFileMemberStore,
@@ -55,6 +55,7 @@ from .principals import (
     PrincipalStatus,
 )
 from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider, StoredBrowser
+from .public_config import PublicConfig
 from .resource import (
     DelegatedActor,
     EntitlementProbe,
@@ -67,6 +68,7 @@ from .resource import (
     audit_fields,
     require_proof,
 )
+from .runtime import AppRuntime, Provider, for_app
 from .tokens import (
     AccessTokenContext,
     AccessTokenVerifier,
@@ -75,7 +77,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.0.dev6"
+__version__ = "0.6.0.dev7"
 
 
 def static_dir() -> Path:
@@ -88,6 +90,8 @@ __all__ = [
     "ROTATION_IN_PROGRESS",
     "AccessTokenContext",
     "AccessTokenVerifier",
+    "AppRuntime",
+    "ApplicationAuth",
     "Auth",
     "AuthorizationRequest",
     "BrowserClientConfig",
@@ -137,6 +141,8 @@ __all__ = [
     "PrincipalDirectory",
     "PrincipalSelectionError",
     "PrincipalStatus",
+    "Provider",
+    "PublicConfig",
     "ReauthRequired",
     "RegisteredClaimsPolicy",
     "RequestProof",
@@ -159,6 +165,7 @@ __all__ = [
     "__version__",
     "audit_fields",
     "classify_response",
+    "for_app",
     "require_proof",
     "static_dir",
     "version_conflict",
