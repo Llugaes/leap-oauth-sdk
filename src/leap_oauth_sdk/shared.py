@@ -37,8 +37,17 @@ class SharedTrust:
     cache_dir: Path | None = None
     roles_version: int = field(default=1, kw_only=True)
     roles_max_stale_seconds: int | None = field(default=None, kw_only=True)
+    central_owners: bool = field(default=False, kw_only=True)
+    single_tenant_authority: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
+        if type(self.central_owners) is not bool:
+            raise ConfigurationError("Invalid central owners setting")
+        if self.single_tenant_authority is not None and (
+            not self.single_tenant_authority
+            or self.single_tenant_authority != self.single_tenant_authority.strip()
+        ):
+            raise ConfigurationError("Invalid single-tenant authority")
         if self.public_key == self.roles_key:
             raise ConfigurationError("Provider and roles require separate keys")
         if not self.poll_seconds:

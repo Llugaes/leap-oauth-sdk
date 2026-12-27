@@ -19,6 +19,7 @@ from weakref import WeakKeyDictionary
 from .employee import User
 from .errors import ConfigurationError, Retryable
 from .keystone.middleware import ASGIApp
+from .native import NATIVE_TOKEN_VERSION, NativeIdentity, parse_person_key
 from .public_config import PublicConfig, Schedule
 from .shared import Roles, SharedState, SharedTrust, resolve_roles
 
@@ -218,11 +219,106 @@ class AppRuntime:
         return resolve_roles(
             user,
             self._shared.policy() if self._shared else None,
-            platform_owner=platform_owner,
+            platform_owner=platform_owner
+            if not (self._shared and self._shared.trust.central_owners)
+            else False,
             local_owner=local_owner,
             local_developer=local_developer,
             exclude_developer=exclude_developer,
         )
+
+    def is_central_owner(self, user: User, *, platform_owner: bool = False) -> bool:
+        """Resolve central membership for an already authenticated employee."""
+        return self.roles(user, platform_owner=platform_owner).central_owner
+
+    def _native_roster_owner(self, identity: NativeIdentity) -> bool:
+        authority = f"{identity.issuer.rstrip('/')}/feishu/{identity.feishu_tenant}"
+        if self.is_central_owner(User(authority, identity.person_key)):
+            return True
+        trust = self._shared.trust if self._shared else None
+        return bool(
+            trust
+            and trust.single_tenant_authority == authority
+            and self.is_central_owner(User(identity.issuer, identity.person_key))
+        )
+
+    @staticmethod
+    def _valid_native_identity(identity: object) -> bool:
+        if not isinstance(identity, NativeIdentity):
+            return False
+        try:
+            matches_subject = parse_person_key(identity.person_key) == identity.user_id
+        except ValueError:
+            return False
+        claims = identity.raw_claims
+        now = time.time()
+        return bool(
+            matches_subject
+            and identity.issuer
+            and identity.issuer == claims.get("iss")
+            and identity.audience
+            and identity.audience == claims.get("aud")
+            and identity.feishu_tenant
+            and identity.feishu_tenant == claims.get("feishu_tenant")
+            and identity.person_key == claims.get("sub")
+            and identity.status in {"active", "unknown"}
+            and isinstance(claims.get("person"), dict)
+            and claims["person"].get("user_id") == identity.user_id
+            and claims["person"].get("status") == identity.status
+            and claims.get("ver") == NATIVE_TOKEN_VERSION
+            and all(
+                type(value) is int
+                for value in (identity.issued_at, identity.not_before, identity.expires_at)
+            )
+            and identity.issued_at <= now
+            and identity.not_before <= now < identity.expires_at
+            and claims.get("iat") == identity.issued_at
+            and claims.get("nbf") == identity.not_before
+            and claims.get("exp") == identity.expires_at
+            and claims.get("purpose") == identity.purpose
+            and claims.get("client_id") == identity.client_id
+            and claims.get("act") == identity.actor
+            and claims.get("source") == identity.source
+        )
+
+    def is_native_owner(self, identity: NativeIdentity, *, platform_owner: bool = False) -> bool:
+        """Evaluate a verified direct employee, never a delegated or probe token."""
+        if not self._valid_native_identity(identity):
+            return False
+        if (
+            identity.purpose != "access"
+            or identity.source.get("channel") != "feishu_oauth"
+            or identity.actor is not None
+            or "act" in identity.raw_claims
+            or "parent_jti" in identity.raw_claims
+        ):
+            return False
+        if self._shared and self._shared.trust.central_owners:
+            return self._native_roster_owner(identity)
+        return platform_owner is True
+
+    def is_native_owner_probe(
+        self, identity: NativeIdentity, *, platform_owner: bool = False
+    ) -> bool:
+        """Evaluate installation eligibility only, never business access."""
+        if not self._valid_native_identity(identity):
+            return False
+        actor = identity.actor
+        if (
+            identity.purpose != "entitlement_probe"
+            or identity.source.get("channel") != "obo"
+            or actor is None
+            or actor.get("type") != "obo"
+            or actor.get("sub") != identity.client_id
+            or "act" in actor
+            or not actor.get("parent_aud")
+            or not actor.get("parent_jti")
+            or "sakamoto_platform_owner" in identity.raw_claims
+        ):
+            return False
+        if self._shared and self._shared.trust.central_owners:
+            return self._native_roster_owner(identity)
+        return platform_owner is True
 
     def is_central_owner_key(self, digest: str) -> bool:
         """Protect a managed roster entry. This check cannot authenticate an actor."""

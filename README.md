@@ -85,6 +85,12 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 - 对已通过本人认证的员工调用 `runtime.roles(user, platform_owner=proof, local_owner=owner, local_developer=dev, exclude_developer=excluded)`。平台证明应取当次验证结果。中央 Owner 和本地 Owner 均有业务 Owner 身份。排除只作用于继承的开发者，本地独立授予的开发者由业务自行管理。业务决定开发者可以做哪些操作。机器、委托、平台管理及数据归属继续按原专用证明检查。
 - 管理业务成员时只改本地记录。将开发者排除项单独存入业务持久层或应用规则，按请求合并中央名单。授权写入前再次检查身份与角色。换源前校对应用排除项和本地授权使用的来源与账号。
 
+#### 中央 Owner 接管
+
+在部署信任中显式设置 `SharedTrust(..., central_owners=True)` 后，`runtime.roles(user, platform_owner=...)` 的中央 Owner 仅来自当前验签名单。名单不可用或移除该员工时，旧平台标志不会恢复权限。本地 Owner、应用 Owner 和开发者规则继续独立生效。默认不启用以保留旧客户端行为。`runtime.is_central_owner(user, platform_owner=...)` 只检查中央身份，调用者须先验证本人身份。
+
+原生票先用业务配置的 `NativeAccessTokenVerifier` 验证，再把得到的 `NativeIdentity` 传给 `runtime.is_native_owner(identity, platform_owner=...)`。接口只接受本人 access 票。`runtime.is_native_owner_probe(identity, platform_owner=...)` 只用于受托资格探测，不能授权业务访问。两者均按当前名单重新判断，不应缓存授权结果。默认按精确 `issuer/feishu/tenant` 与人员键匹配。对已确认的单租户旧 `issuer` 名单，可显式设置 `single_tenant_authority` 为完整的 `issuer/feishu/tenant`，并仅允许业务验票器接收该租户。
+
 #### 长期角色名单
 
 从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。
