@@ -16,9 +16,11 @@ from types import MappingProxyType
 from typing import Any, cast
 from weakref import WeakKeyDictionary
 
+from .employee import User
 from .errors import ConfigurationError, Retryable
 from .keystone.middleware import ASGIApp
 from .public_config import PublicConfig, Schedule
+from .shared import Roles, SharedState, SharedTrust, resolve_roles
 
 _LOG = logging.getLogger(__name__)
 _NAME = re.compile(r"[a-z][a-z0-9._-]{0,79}")
@@ -64,6 +66,7 @@ class Dispatch:
 
 
 _DEFAULT = Dispatch()
+_SEED = Dispatch(1)
 
 
 @dataclass(slots=True)
@@ -120,6 +123,7 @@ class AppRuntime:
         self._bound = ContextVar[_Pin | None](f"leap.auth.{app}", default=None)
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._shared: SharedState | None = None
         self._source: PublicConfig | None = None
         self._schedule: Schedule | None = None
         self._pid = 0
@@ -144,11 +148,87 @@ class AppRuntime:
         with self._lock:
             self._stop.set()
             self._stop = threading.Event()
+            self._shared = None
             self._source = source
             self._providers = registry
             self._schedule = None
             self._loaded = None
             self._pid = self._revision = 0
+
+    def use_shared(self, trust: SharedTrust, *, short_lived: bool = False) -> None:
+        """Opt in at startup. An explicit strict manifest always takes precedence."""
+        with self._lock:
+            if self._source is not None:
+                return
+            if self._shared is None:
+                self._shared = SharedState(self.app, trust, short_lived)
+            elif self._shared.trust != trust:
+                raise ConfigurationError("Conflicting shared trust for this application")
+            elif short_lived and not self._pid:
+                self._shared.short_lived = True
+
+    def configuration_status(self) -> dict[str, str | int]:
+        """Read the selected revision without forcing a download."""
+        from . import __version__
+
+        revision, provider, source = 0, "sakamoto", "local"
+        try:
+            selected = self.snapshot()
+            revision, provider = selected.revision, selected.name
+            if self._source is not None:
+                source = "cache"
+            if self._shared is not None:
+                active, source = self._shared.current()
+                if active != revision:
+                    source = "seed" if revision == 1 else "cache"
+            elif self._schedule and self._schedule.remote:
+                source = "remote"
+        except (ConfigurationError, Retryable):
+            provider, source = "unavailable", "unavailable"
+        policy = self._shared.policy() if self._shared else None
+        return dict(
+            revision=revision,
+            provider=provider,
+            source=source,
+            sdk_version=__version__,
+            roles_revision=policy.revision if policy else 0,
+        )
+
+    def configuration_headers(self) -> dict[str, str]:
+        state = self.configuration_status()
+        return {
+            "X-Leap-Auth-Revision": str(state["revision"]),
+            "X-Leap-Auth-Provider": str(state["provider"]),
+            "X-Leap-Auth-Source": str(state["source"]),
+            "X-Leap-Auth-SDK": str(state["sdk_version"]),
+            "X-Leap-Auth-Roles": str(state["roles_revision"]),
+        }
+
+    def roles(
+        self,
+        user: User,
+        *,
+        platform_owner: bool = False,
+        local_owner: bool = False,
+        local_developer: bool = False,
+        exclude_developer: bool = False,
+    ) -> Roles:
+        """Resolve a verified employee's business roles. Recheck at privileged writes."""
+        self.snapshot()
+        return resolve_roles(
+            user,
+            self._shared.policy() if self._shared else None,
+            platform_owner=platform_owner,
+            local_owner=local_owner,
+            local_developer=local_developer,
+            exclude_developer=exclude_developer,
+        )
+
+    def is_central_owner_key(self, digest: str) -> bool:
+        """Protect a managed roster entry. This check cannot authenticate an actor."""
+        self.snapshot()
+        policy = self._shared.policy() if self._shared else None
+        return policy is not None and digest in policy.owners
 
     def bind[T, **P](
         self, operation: str, default: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -198,6 +278,10 @@ class AppRuntime:
         """Read the verified schedule. The periodic refresh fetches outside the request lock."""
         with self._lock:
             source = self._source
+            shared = self._shared
+        if shared is not None:
+            shared.update(force=force)
+            return
         if source is None:
             return
         schedule = source.read(self.app, self._check, force=force)
@@ -207,8 +291,9 @@ class AppRuntime:
             ):
                 self._schedule = schedule
 
-    def _poll(self, stop: threading.Event, interval: int) -> None:
-        while not stop.wait(interval):
+    def _poll(self, stop: threading.Event, interval: int, immediate: bool = False) -> None:
+        while immediate or not stop.wait(interval):
+            immediate = False
             try:
                 self.refresh()
             except (ConfigurationError, Retryable):
@@ -216,15 +301,22 @@ class AppRuntime:
 
     def _start(self) -> None:
         with self._lock:
-            source = self._source
-            if source is None or self._pid == os.getpid():
+            source, shared = self._source, self._shared
+            if self._pid == os.getpid():
                 return
-            # Start on first use, including after a pre-fork server has created workers.
-            self.refresh(force=False)
-            if source.poll_seconds:
+            # A server can use the current credential verifier while its first poll runs.
+            if shared is not None:
+                shared.update(force=False, cache_only=not shared.short_lived)
+                interval = 0 if shared.short_lived else shared.trust.poll_seconds
+            elif source is not None:
+                self.refresh(force=False)
+                interval = source.poll_seconds
+            else:
+                return
+            if interval:
                 threading.Thread(
                     target=self._poll,
-                    args=(self._stop, source.poll_seconds),
+                    args=(self._stop, interval, shared is not None),
                     name=f"leap-config-{self.app}",
                     daemon=True,
                 ).start()
@@ -234,11 +326,18 @@ class AppRuntime:
         bound = self._bound.get()
         if bound is not None and bound.active:
             return bound.selection
-        if self._source is None:
+        if self._source is None and self._shared is None:
             return _DEFAULT
         if self._pid != os.getpid():
             self._start()
         with self._lock:
+            if self._shared is not None:
+                revision, _ = self._shared.current()
+                if revision == 1:
+                    return _SEED
+                if self._loaded is None or revision != self._loaded.revision:
+                    self._loaded = Dispatch(revision)
+                return self._loaded
             if self._schedule is None:
                 raise Retryable("auth_config_unavailable", "No trusted provider configuration")
             selected = self._schedule.active(int(time.time()))

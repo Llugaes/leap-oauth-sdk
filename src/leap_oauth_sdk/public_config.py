@@ -29,6 +29,7 @@ _LIMIT = 65536
 class Schedule:
     current: Manifest | None
     latest: Manifest
+    remote: bool = False
 
     @property
     def revision(self) -> int:
@@ -101,7 +102,22 @@ class PublicConfig:
                     raise ConfigurationError("Provider configuration too large")
             return bytes(raw)
 
+    def _verify(self, data: bytes, app: str, now: int) -> Manifest:
+        from . import __version__
+        from .signed_config import verify_manifest
+
+        return verify_manifest(data, self.public_key, app=app, sdk_version=__version__, now=now)
+
     def read(self, app: str, check: Callable[[str], None], *, force: bool) -> Schedule:
+        return self._load(app, check, force=force, cache_only=False)
+
+    def read_cached(self, app: str) -> Schedule:
+        """Open only a previously verified schedule, rechecking its signatures."""
+        return self._load(app, lambda _: None, force=False, cache_only=True)
+
+    def _load(
+        self, app: str, check: Callable[[str], None], *, force: bool, cache_only: bool
+    ) -> Schedule:
         try:
             self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             namespace = hashlib.sha256(self.public_key + app.encode()).hexdigest()
@@ -110,28 +126,31 @@ class PublicConfig:
                     "CREATE TABLE IF NOT EXISTS schedule("
                     "id INTEGER PRIMARY KEY, previous BLOB, newest BLOB, checked INTEGER)"
                 )
-                return self._read(db, app, check, force)
+                return self._read(db, app, check, force, cache_only)
         except (OSError, sqlite3.Error):
             raise Retryable("auth_config_storage", "Provider cache unavailable") from None
 
     def _read(
-        self, db: sqlite3.Connection, app: str, check: Callable[[str], None], force: bool
+        self,
+        db: sqlite3.Connection,
+        app: str,
+        check: Callable[[str], None],
+        force: bool,
+        cache_only: bool,
     ) -> Schedule:
-        from . import __version__
-        from .signed_config import verify_manifest
-
         def verify(raw: bytes, now: int) -> Manifest:
-            return verify_manifest(raw, self.public_key, app=app, sdk_version=__version__, now=now)
+            return self._verify(raw, app, now)
 
         now = int(time.time())
         row = db.execute("SELECT checked, newest FROM schedule WHERE id=1").fetchone()
         data = None
         fresh = (
             row is not None
+            and isinstance(row[0], int)
             and 0 <= now - row[0] < self.poll_seconds
             and now < verify(row[1], 0).expires_at
         )
-        if force or not fresh:
+        if not cache_only and (force or not fresh):
             try:
                 data = self._fetch()
             except (OSError, httpx.HTTPError, ConfigurationError):
@@ -164,4 +183,4 @@ class PublicConfig:
         if head is None:
             raise Retryable("auth_config_unavailable", "Cannot load signed provider configuration")
         db.commit()
-        return Schedule(previous, head)
+        return Schedule(previous, head, remote=data is not None and data == latest)

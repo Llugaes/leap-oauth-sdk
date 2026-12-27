@@ -69,6 +69,7 @@ from .resource import (
     require_proof,
 )
 from .runtime import AppRuntime, Provider, for_app
+from .shared import Roles, SharedTrust, role_key
 from .tokens import (
     AccessTokenContext,
     AccessTokenVerifier,
@@ -77,7 +78,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.0.dev7"
+__version__ = "0.6.0.dev8"
 
 
 def static_dir() -> Path:
@@ -154,7 +155,9 @@ __all__ = [
     "SakamotoResourceProvider",
     "SearchPage",
     "ServiceActor",
+    "Roles",
     "SessionStore",
+    "SharedTrust",
     "StoredBrowser",
     "StoredMembers",
     "User",
@@ -167,6 +170,7 @@ __all__ = [
     "classify_response",
     "for_app",
     "require_proof",
+    "role_key",
     "static_dir",
     "version_conflict",
 ]

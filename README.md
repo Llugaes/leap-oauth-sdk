@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前预发行版为 **`0.6.0.dev7`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前预发行版为 **`0.6.0.dev8`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -27,7 +27,7 @@
 从 PyPI 安装指定版本。
 
 ```bash
-uv add 'leap-oauth-sdk==0.6.0.dev7'
+uv add 'leap-oauth-sdk==0.6.0.dev8'
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
@@ -67,6 +67,26 @@ company = "installed_provider:build_for_app"
 
 ### 公共配置
 
+部署方可以把 HTTPS 目录和两把 Ed25519 公钥放进业务私有配置模块，新业务只需在第一次读取运行时前调用一次。外部使用者按需启用。显式传给 `configure` 的签名清单和原有环境变量配置优先生效。
+
+```python
+from leap_oauth_sdk import SharedTrust, for_app
+
+runtime = for_app("example")
+trust = SharedTrust("https://auth.example.com/config", provider_public_bytes, roles_public_bytes)
+runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_lived=True)
+```
+
+服务冷启动先读签名缓存，后台立即拉取，默认每 60 秒更新。短命进程第一次读取会同步检查，缓存有效期内复用已有结果。用 `runtime.configuration_status()` 查看当前来源、版本、角色版本和 SDK 版本。健康接口可附加 `runtime.configuration_headers()`。来源为 `seed` 时使用内置 Sakamoto 校验流程，`remote` 表示已读到远端版本，`cache` 表示复用已验证的配置。
+
+- `provider.jws` 使用下文的来源清单，`apps` 填 `["shared"]`，从版本 2 起递增。共享模式保留版本 1 作为 Sakamoto 离线启动基线，只接受 Sakamoto。切换来源时需使用支持目标来源且已锁定新基线的 SDK，或者使用下文的严格模式。
+- `roles.jws` 使用独立的 Ed25519 密钥、`typ=leap-roles-v1` 和独立版本号。字段为 `revision`、`effective_at`、`expires_at`、`provider`、`owners`、`developers` 和 `apps`。后两份人员名单使用 `role_key(user)` 生成的精确账号摘要。摘要可以被猜测，名单须放在受控的内部站点。存在增量角色或应用规则时，有效期最长七天。续签应使用更高版本并保留应用规则。
+- 角色清单中的 `apps` 是以应用名为键的对象，每个应用提供 `owners`、`developers`、`exclude_developers` 三个列表。空对象表示各应用使用自己的现有授权。角色名单无有效签名或过期时，SDK 只采用当次平台证明和业务自己的授权。
+- 对已通过本人认证的员工调用 `runtime.roles(user, platform_owner=proof, local_owner=owner, local_developer=dev, exclude_developer=excluded)`。平台证明应取当次验证结果。中央 Owner 和本地 Owner 均有业务 Owner 身份。排除只作用于继承的开发者，本地独立授予的开发者由业务自行管理。业务决定开发者可以做哪些操作。机器、委托、平台管理及数据归属继续按原专用证明检查。
+- 管理业务成员时只改本地记录。将开发者排除项单独存入业务持久层或应用规则，按请求合并中央名单。授权写入前再次检查身份与角色。换源前校对应用排除项和本地授权使用的来源与账号。
+
+### 显式签名清单与本地 Provider
+
 把以下字段写入 JSON。时间使用 UTC Unix 秒，应用名精确匹配，版本支持 `X.Y.Z` 和 `X.Y.Z.devN`。先发布当前来源的有效清单，确认所有实例能读取它，再提高 revision 并设置新的来源和生效时间。
 
 ```json
@@ -74,7 +94,7 @@ company = "installed_provider:build_for_app"
   "revision": 1,
   "apps": ["example"],
   "provider": "sakamoto",
-  "minimum_sdk_version": "0.6.0.dev7",
+  "minimum_sdk_version": "0.6.0.dev8",
   "effective_at": 1800000000,
   "expires_at": 1800604800
 }
