@@ -11,15 +11,13 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Protocol
 from urllib.parse import urlsplit
 
 import httpx
 
 from .errors import ConfigurationError, Retryable
-
-if TYPE_CHECKING:
-    from .signed_config import Manifest
+from .signed_config import Manifest
 
 _LOG = logging.getLogger(__name__)
 _LIMIT = 65536
@@ -42,10 +40,22 @@ class Schedule:
         return choice
 
 
-@dataclass(frozen=True, slots=True)
-class PublicConfig:
-    """Read from a local absolute path or a fixed HTTPS object. No secrets in manifests."""
+class _Document(Protocol):
+    @property
+    def revision(self) -> int: ...
+    @property
+    def provider(self) -> str: ...
+    @property
+    def effective_at(self) -> int: ...
+    @property
+    def expires_at(self) -> int | None: ...
 
+
+@dataclass(frozen=True, slots=True)
+class SignedFeed[T: _Document]:
+    """Transport and high-water storage shared by expiring and durable feeds."""
+
+    _prefix = b""
     location: str
     public_key: bytes
     cache_dir: Path
@@ -65,22 +75,6 @@ class PublicConfig:
                 or url.fragment
             ):
                 raise ConfigurationError("Expected HTTPS URL or absolute local manifest path")
-
-    @classmethod
-    def from_env(cls) -> PublicConfig | None:
-        location = os.environ.get("LEAP_AUTH_MANIFEST")
-        key = os.environ.get("LEAP_AUTH_PUBLIC_KEY")
-        if location is None and key is None:
-            return None
-        if not location or not key:
-            raise ConfigurationError("Both provider manifest and verification key are required")
-        try:
-            public = bytes.fromhex(key)
-            interval = int(os.getenv("LEAP_AUTH_POLL_SECONDS", "300"))
-        except ValueError:
-            raise ConfigurationError("Invalid provider configuration") from None
-        cache = Path(os.getenv("LEAP_AUTH_CACHE_DIR", str(Path.home() / ".cache" / "leap-auth")))
-        return cls(location, public, cache, interval)
 
     def _fetch(self) -> bytes:
         if Path(self.location).is_absolute():
@@ -102,25 +96,15 @@ class PublicConfig:
                     raise ConfigurationError("Provider configuration too large")
             return bytes(raw)
 
-    def _verify(self, data: bytes, app: str, now: int) -> Manifest:
-        from . import __version__
-        from .signed_config import verify_manifest
-
-        return verify_manifest(data, self.public_key, app=app, sdk_version=__version__, now=now)
-
-    def read(self, app: str, check: Callable[[str], None], *, force: bool) -> Schedule:
-        return self._load(app, check, force=force, cache_only=False)
-
-    def read_cached(self, app: str) -> Schedule:
-        """Open only a previously verified schedule, rechecking its signatures."""
-        return self._load(app, lambda _: None, force=False, cache_only=True)
+    def _verify(self, data: bytes, app: str, now: int) -> T:
+        raise NotImplementedError
 
     def _load(
         self, app: str, check: Callable[[str], None], *, force: bool, cache_only: bool
-    ) -> Schedule:
+    ) -> tuple[T | None, T, int, bool]:
         try:
             self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            namespace = hashlib.sha256(self.public_key + app.encode()).hexdigest()
+            namespace = hashlib.sha256(self._prefix + self.public_key + app.encode()).hexdigest()
             with closing(sqlite3.connect(self.cache_dir / (namespace + ".sqlite3"))) as db:
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS schedule("
@@ -137,19 +121,17 @@ class PublicConfig:
         check: Callable[[str], None],
         force: bool,
         cache_only: bool,
-    ) -> Schedule:
-        def verify(raw: bytes, now: int) -> Manifest:
+    ) -> tuple[T | None, T, int, bool]:
+        def verify(raw: bytes, now: int) -> T:
             return self._verify(raw, app, now)
 
         now = int(time.time())
         row = db.execute("SELECT checked, newest FROM schedule WHERE id=1").fetchone()
         data = None
-        fresh = (
-            row is not None
-            and isinstance(row[0], int)
-            and 0 <= now - row[0] < self.poll_seconds
-            and now < verify(row[1], 0).expires_at
-        )
+        fresh = False
+        if row is not None and isinstance(row[0], int) and 0 <= now - row[0] < self.poll_seconds:
+            expiry = verify(row[1], 0).expires_at
+            fresh = expiry is None or now < expiry
         if not cache_only and (force or not fresh):
             try:
                 data = self._fetch()
@@ -158,8 +140,8 @@ class PublicConfig:
 
         # Re-read after IO under a writer lock. A slower poller must not undo a newer update.
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT previous, newest FROM schedule WHERE id=1").fetchone()
-        before, latest = row or (None, None)
+        row = db.execute("SELECT previous, newest, checked FROM schedule WHERE id=1").fetchone()
+        before, latest, checked = row or (None, None, None)
         now = int(time.time())
         # Keep the signed revision floor even after expiry. active() enforces the time window.
         head = verify(latest, 0) if latest is not None else None
@@ -179,8 +161,48 @@ class PublicConfig:
                     if head and head.effective_at <= now:
                         previous, before = head, latest
                     head, latest = incoming, data
+                # A clock rollback must not reactivate a withdrawn durable role on restart.
+                if head.expires_at is None and type(checked) is int and checked > now:
+                    raise Retryable("auth_config_clock", "Role sync clock moved backwards")
+                checked = now
                 db.execute("INSERT OR REPLACE INTO schedule VALUES(1,?,?,?)", (before, latest, now))
-        if head is None:
+        if head is None or type(checked) is not int:
             raise Retryable("auth_config_unavailable", "Cannot load signed provider configuration")
         db.commit()
-        return Schedule(previous, head, remote=data is not None and data == latest)
+        return previous, head, checked, data is not None and data == latest
+
+
+@dataclass(frozen=True, slots=True)
+class PublicConfig(SignedFeed[Manifest]):
+    """Read from a local absolute path or a fixed HTTPS object. No secrets in manifests."""
+
+    @classmethod
+    def from_env(cls) -> PublicConfig | None:
+        location = os.environ.get("LEAP_AUTH_MANIFEST")
+        key = os.environ.get("LEAP_AUTH_PUBLIC_KEY")
+        if location is None and key is None:
+            return None
+        if not location or not key:
+            raise ConfigurationError("Both provider manifest and verification key are required")
+        try:
+            public = bytes.fromhex(key)
+            interval = int(os.getenv("LEAP_AUTH_POLL_SECONDS", "300"))
+        except ValueError:
+            raise ConfigurationError("Invalid provider configuration") from None
+        cache = Path(os.getenv("LEAP_AUTH_CACHE_DIR", str(Path.home() / ".cache" / "leap-auth")))
+        return cls(location, public, cache, interval)
+
+    def _verify(self, data: bytes, app: str, now: int) -> Manifest:
+        from . import __version__
+        from .signed_config import verify_manifest
+
+        return verify_manifest(data, self.public_key, app=app, sdk_version=__version__, now=now)
+
+    def read(self, app: str, check: Callable[[str], None], *, force: bool) -> Schedule:
+        current, latest, _, remote = self._load(app, check, force=force, cache_only=False)
+        return Schedule(current, latest, remote)
+
+    def read_cached(self, app: str) -> Schedule:
+        """Open only a previously verified schedule, rechecking its signatures."""
+        current, latest, _, _ = self._load(app, lambda _: None, force=False, cache_only=True)
+        return Schedule(current, latest)

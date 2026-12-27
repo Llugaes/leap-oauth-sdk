@@ -1,0 +1,151 @@
+* { box-sizing: border-box }
+:root {
+  font: 14px/1.55 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  color: #1a2632;
+  background: #f6f8fa;
+  --muted: #5e6d7b;
+  --line: #e3e8ed;
+  --green: #00745d;
+  --red: #b53737;
+}
+body, p, h1, h2 { margin: 0 }
+[hidden] { display: none !important }
+button, a, select, input {
+  appearance: none;
+  background: white;
+  color: inherit;
+  font: inherit;
+  border-radius: 8px;
+  border: 1px solid #d6dce1;
+  padding: 7px 13px;
+  line-height: 22px;
+  text-decoration: none;
+  min-width: 0;
+}
+button, a, select { cursor: pointer; white-space: nowrap }
+button { font-weight: 500 }
+button:enabled:hover { background: #f3f6f7 }
+button:disabled { opacity: .48; cursor: default }
+:focus-visible { outline: solid 3px #4cae9b70; outline-offset: 1px }
+.primary { display: inline-block; color: white; background: var(--green); border-color: var(--green); font-weight: 600; padding-inline: 18px }
+.primary:enabled:hover, a.primary:hover { background: #005c4c }
+.danger { background: var(--red); border-color: var(--red) }
+.danger:enabled:hover { background: #962d2d }
+.link { color: var(--green); background: none; border: none; padding-inline: 6px }
+select {
+  background-image: linear-gradient(45deg, transparent 50%, #71828e 50%),
+                    linear-gradient(135deg, #71828e 50%, transparent 50%);
+  background-position: calc(100% - 18px) 16px, calc(100% - 13px) 16px;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 34px;
+}
+.shell { width: min(1120px, 92%); margin-inline: auto }
+header { background: white; border-bottom: 1px solid var(--line) }
+.top, nav, #account, .brand, .heading, .toolbar, .delivery, .modalTitle, footer, .person, .tags {
+  display: flex;
+  align-items: center;
+}
+.top { min-height: 68px; gap: 46px }
+.brand { font-size: 22px; font-weight: 750; letter-spacing: -.9px }
+.brand i {
+  width: 23px; height: 23px; margin-right: 10px; background: var(--green);
+  clip-path: polygon(24% 0, 62% 0, 41% 66%, 100% 66%, 90% 100%, 0 100%);
+}
+.brand span { font-size: 15px; font-weight: 550; color: var(--muted); letter-spacing: 0; margin-left: 10px }
+nav { gap: 22px; align-self: stretch }
+nav button, #account button { background: none; color: var(--muted); border: 0; border-radius: 0; padding-inline: 5px }
+nav button { height: 100%; border-bottom: 3px solid transparent; padding-top: 10px }
+nav [aria-current] { border-color: var(--green); color: var(--green); font-weight: 650 }
+#account { gap: 13px; margin-left: auto; font-size: 13px }
+#username { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 160px }
+#entry { max-width: 420px; margin: 14vh auto; border: 1px solid var(--line); border-radius: 15px; padding: 34px; background: white }
+#entry p { margin: 8px 0 20px }
+h1 { font-size: 26px; letter-spacing: -.5px; line-height: 1.35; font-weight: 660 }
+h2 { font-size: 19px }
+p, small, #summary, .delivery { color: var(--muted) }
+.heading, .modalTitle { justify-content: space-between; gap: 20px }
+.heading { margin: 42px 0 28px }
+#hint { margin-top: 8px }
+#add { flex: none }
+#add::before { content: "+"; font-size: 18px; margin-right: 6px; vertical-align: -1px }
+.toolbar { gap: 10px; margin-bottom: 16px; flex-wrap: wrap }
+.filter { position: relative; width: 260px; max-width: 100% }
+.filter::before, .filter::after { content: ""; position: absolute; pointer-events: none }
+.filter::before { width: 11px; height: 11px; border: 1.7px solid #72818b; border-radius: 50%; left: 14px; top: 11px }
+.filter::after { width: 6px; height: 1.7px; background: #72818b; transform: rotate(45deg); left: 25px; top: 25px }
+.filter input { width: 100%; padding-left: 40px }
+#application { max-width: 260px; font-weight: 600 }
+.delivery { margin-left: auto; gap: 10px; font-size: 13px }
+#status::before { content: ""; display: inline-block; border-radius: 50%; width: 7px; height: 7px; margin-right: 7px; background: #159472; vertical-align: 1px }
+#status.busy::before { background: #bd7100 }
+#refresh { background: transparent; border-color: transparent; padding: 4px 6px; color: var(--green) }
+#table { background: white; border: solid 1px #dee4e8; border-radius: 12px; overflow: hidden; box-shadow: 0 2px 5px #17283603 }
+table { border-collapse: collapse; width: 100%; table-layout: fixed; text-align: left }
+th, td { padding: 14px 20px; overflow-wrap: anywhere }
+th { background: #f0f3f6; color: #576371; font-size: 13px; font-weight: 550; padding-block: 11px }
+tr + tr, thead + tbody { border-top: 1px solid var(--line) }
+tbody tr:hover { background: #fafcfc }
+.members :is(th,td):first-child { width: 35% }
+.members :is(th,td):last-child { width: 148px; text-align: right }
+.members :is(th,td):nth-child(3) { width: 28% }
+.person { gap: 12px; text-align: left; white-space: normal; min-width: 0 }
+.person > div { min-width: 0; overflow-wrap: anywhere }
+.person strong { font-weight: 600 }
+.person small { display: block; font-weight: 400; font-size: 12px; margin-top: 2px }
+.avatar { flex: none; display: grid; place-content: center; width: 36px; height: 36px; border-radius: 50%; color: #096457; background: #dff3ee; font-weight: 620 }
+.c1 { color: #505891; background: #ebecfd }
+.c2 { color: #8d5622; background: #fdf1de }
+.c3 { color: #345c98; background: #e1effc }
+.tags { gap: 5px; flex-wrap: wrap }
+.tag { border-radius: 5px; display: inline-block; font-size: 12px; font-weight: 575; padding: 2px 8px; color: #605222; background: #fff2d2 }
+.dev { background: #e6f0ff; color: #2a56a0 }
+.excluded { background: #f1f2f5; color: #5f6572 }
+td small { font-size: 13px }
+#summary { font-size: 13px; margin: 14px 0 48px }
+.empty { color: var(--muted); text-align: center; padding: 60px 14px }
+dialog { background: white; color: inherit; border: 0; padding: 0; width: min(490px, 94vw); border-radius: 16px; box-shadow: 0 24px 110px #142c4438; max-height: 92dvh }
+dialog::backdrop { background: #101e3257 }
+.modalTitle { padding: 20px 24px 14px }
+#close { font: 24px/32px system-ui; background: none; color: var(--muted); padding: 0 7px; border: none }
+#body { padding: 0 24px 22px; overflow-wrap: anywhere }
+#picker .filter { display: block; width: 100% }
+#results { margin-top: 12px; max-height: 40dvh; min-height: 92px; overflow-y: auto }
+#results button { width: 100%; padding: 10px; border: 0; white-space: normal }
+#results button:enabled:hover { background: #ecf8f5 }
+#selected { padding: 14px; background: #f5f8f9; border-radius: 10px; margin-bottom: 20px }
+#action { display: block; width: 100%; margin: 6px 0 12px }
+#impact { font-size: 13px; line-height: 1.7 }
+#problem, #error { font-size: 14px; color: var(--red); margin: 10px 0; white-space: normal }
+footer { border-top: 1px solid var(--line); padding: 16px 24px; justify-content: end; gap: 10px }
+#again { margin-right: auto }
+#toast { position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%); padding: 11px 18px; background: #153b34; color: white; font-size: 14px; border-radius: 9px; max-width: 95vw; pointer-events: none }
+@media(max-width: 800px) {
+  .top { flex-wrap: wrap; gap: 0; padding-top: 12px }
+  nav { order: 3; width: 100%; margin-top: 6px; gap: 24px }
+  #username { max-width: 105px }
+  #account { gap: 6px }
+  .brand { font-size: 20px }
+  .brand span { font-size: 14px }
+  .heading { margin: 24px 0 18px; display: grid; grid-template-columns: 1fr auto; gap: 8px }
+  .heading > div { display: contents }
+  #hint { grid-area: 2 / 1 / auto / -1; margin-top: 0; font-size: 13px }
+  h1 { font-size: 22px; line-height: 38px }
+  .primary { padding-inline: 12px }
+  .toolbar { gap: 8px; margin-bottom: 8px }
+  #application { max-width: 100%; width: 100% }
+  .filter { flex: 1; min-width: 0 }
+  .delivery { width: 100%; justify-content: space-between }
+  table, tbody, tr, td { display: block }
+  thead { display: none }
+  .members tr { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px }
+  tr { padding: 16px }
+  td, .members td:nth-child(n) { padding: 0; width: auto }
+  .members td:nth-child(2), .members td:nth-child(3) { grid-column: 1 / -1; padding-left: 48px }
+  .members td:last-child { grid-area: 1 / 2 }
+  .events td { margin: 4px 0 }
+  .events td:first-child, .events td:last-child { font-size: 12px; color: var(--muted) }
+  .modalTitle, #body, footer { padding-inline: 16px }
+  footer { gap: 4px }
+  #toast { width: max-content }
+}

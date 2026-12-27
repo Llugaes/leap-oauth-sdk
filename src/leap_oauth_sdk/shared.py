@@ -9,7 +9,8 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 from ._signed_document import decode_document
 from .employee import User
 from .errors import ConfigurationError, Retryable
-from .public_config import PublicConfig, Schedule
+from .public_config import PublicConfig, Schedule, SignedFeed
 from .signed_config import Manifest
 
 _LOG = logging.getLogger(__name__)
@@ -34,26 +35,46 @@ class SharedTrust:
     roles_key: bytes
     poll_seconds: int = 60
     cache_dir: Path | None = None
+    roles_version: int = field(default=1, kw_only=True)
+    roles_max_stale_seconds: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.public_key == self.roles_key:
             raise ConfigurationError("Provider and roles require separate keys")
         if not self.poll_seconds:
             raise ConfigurationError("Shared configuration requires periodic refresh")
+        if type(self.roles_version) is not int or self.roles_version not in (1, 2):
+            raise ConfigurationError("Invalid roles version")
+        if self.roles_max_stale_seconds is not None and (
+            self.roles_version != 2
+            or type(self.roles_max_stale_seconds) is not int
+            or self.roles_max_stale_seconds < 0
+        ):
+            raise ConfigurationError("Invalid roles offline limit")
         if not Path(self.location).is_absolute():
             url = urlsplit(self.location)
             if url.query or url.fragment or url.scheme != "https" or not url.hostname:
                 raise ConfigurationError("Expected an HTTPS or absolute configuration directory")
 
-    def sources(self) -> tuple[PublicConfig, PublicConfig]:
+    def sources(self) -> tuple[PublicConfig, PublicConfig | _RolesV2Source]:
         base = self.location.rstrip("/")
         cache = self.cache_dir
         if cache is None:
             configured = os.getenv("LEAP_AUTH_CACHE_DIR")
             cache = Path(configured) if configured else Path.home() / ".cache" / "leap-auth"
-        return (
-            _SelectionSource(f"{base}/provider.jws", self.public_key, cache, self.poll_seconds),
-            _RolesSource(f"{base}/roles.jws", self.roles_key, cache, self.poll_seconds),
+        selection = _SelectionSource(
+            f"{base}/provider.jws", self.public_key, cache, self.poll_seconds
+        )
+        if self.roles_version == 2:
+            return selection, _RolesV2Source(
+                f"{base}/roles-v2.jws",
+                self.roles_key,
+                cache,
+                self.poll_seconds,
+                max_stale=self.roles_max_stale_seconds,
+            )
+        return selection, _RolesSource(
+            f"{base}/roles.jws", self.roles_key, cache, self.poll_seconds
         )
 
 
@@ -94,6 +115,46 @@ class RolePolicy(Manifest):
     exclusions: frozenset[str]
 
 
+@dataclass(frozen=True, slots=True)
+class RolePolicyV2:
+    revision: int
+    provider: str
+    effective_at: int
+    owners: frozenset[str]
+    developers: frozenset[str]
+    app_owners: frozenset[str]
+    app_developers: frozenset[str]
+    exclusions: frozenset[str]
+
+    @property
+    def expires_at(self) -> None:
+        return None
+
+
+def _role_members(
+    doc: dict[str, object], app: str
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+    owners, developers = _keys(doc["owners"]), _keys(doc["developers"])
+    apps = doc["apps"]
+    if not isinstance(apps, dict):
+        raise ConfigurationError("Invalid application role table")
+    local_owners = local_developers = excluded = frozenset[str]()
+    for name, overlay in cast(dict[str, object], apps).items():
+        if not _NAME.fullmatch(name) or not isinstance(overlay, dict):
+            raise ConfigurationError("Invalid application role entry")
+        rules = cast(dict[str, object], overlay)
+        if rules.keys() != {"owners", "developers", "exclude_developers"}:
+            raise ConfigurationError("Invalid application role fields")
+        extra = (
+            _keys(rules["owners"]),
+            _keys(rules["developers"]),
+            _keys(rules["exclude_developers"]),
+        )
+        if name == app:
+            local_owners, local_developers, excluded = extra
+    return owners, developers, local_owners, local_developers, excluded
+
+
 def verify_roles(data: bytes, public_key: bytes, *, app: str, now: int) -> RolePolicy:
     """A separately signed roster, scoped to a provider with independent app overlays."""
     doc = decode_document(data, public_key, typ="leap-roles-v1")
@@ -119,26 +180,9 @@ def verify_roles(data: bytes, public_key: bytes, *, app: str, now: int) -> RoleP
         or end <= max(now, start)
     ):
         raise ConfigurationError("Invalid or expired role policy")
-    owners, developers = _keys(doc["owners"]), _keys(doc["developers"])
-    apps = doc["apps"]
-    if not isinstance(apps, dict):
-        raise ConfigurationError("Invalid application role table")
-    local_owners = local_developers = excluded = frozenset[str]()
-    for name, overlay in cast(dict[str, object], apps).items():
-        if not _NAME.fullmatch(name) or not isinstance(overlay, dict):
-            raise ConfigurationError("Invalid application role entry")
-        rules = cast(dict[str, object], overlay)
-        if rules.keys() != {"owners", "developers", "exclude_developers"}:
-            raise ConfigurationError("Invalid application role fields")
-        extra = (
-            _keys(rules["owners"]),
-            _keys(rules["developers"]),
-            _keys(rules["exclude_developers"]),
-        )
-        if name == app:
-            local_owners, local_developers, excluded = extra
+    owners, developers, local_owners, local_developers, excluded = _role_members(doc, app)
     # An empty roster grants nothing and can be long lived. Bound all added privileges.
-    if (owners or developers or apps) and end - start > 7 * 86400:
+    if (owners or developers or doc["apps"]) and end - start > 7 * 86400:
         raise ConfigurationError("Role policy lifetime exceeds seven days")
     return RolePolicy(
         revision,
@@ -153,9 +197,30 @@ def verify_roles(data: bytes, public_key: bytes, *, app: str, now: int) -> RoleP
     )
 
 
+def verify_roles_v2(data: bytes, public_key: bytes, *, app: str, now: int) -> RolePolicyV2:
+    """Verify a long-lived roster without imposing an expiry on its grants."""
+    if type(app) is not str or not _NAME.fullmatch(app):
+        raise ConfigurationError("Invalid application identifier")
+    if type(now) is not int or now < 0:
+        raise ConfigurationError("Invalid current time")
+    doc = decode_document(data, public_key, typ="leap-roles-v2")
+    if doc.keys() != {"revision", "provider", "effective_at", "owners", "developers", "apps"}:
+        raise ConfigurationError("Invalid role policy fields")
+    revision, start = doc["revision"], doc["effective_at"]
+    if (
+        doc["provider"] != "sakamoto"
+        or type(revision) is not int
+        or revision < 1
+        or type(start) is not int
+        or start < 0
+    ):
+        raise ConfigurationError("Invalid role policy")
+    return RolePolicyV2(revision, "sakamoto", start, *_role_members(doc, app))
+
+
 def resolve_roles(
     user: User,
-    policy: RolePolicy | None,
+    policy: RolePolicy | RolePolicyV2 | None,
     *,
     platform_owner: bool,
     local_owner: bool,
@@ -188,6 +253,45 @@ class _RolesSource(PublicConfig):
         return verify_roles(data, self.public_key, app=app, now=now)
 
 
+@dataclass(frozen=True, slots=True)
+class _RolesV2Schedule:
+    current: RolePolicyV2 | None
+    latest: RolePolicyV2
+    checked: int
+    max_stale: int | None
+
+    @property
+    def revision(self) -> int:
+        return self.latest.revision
+
+    def active(self, now: int) -> RolePolicyV2:
+        if now < self.checked or (
+            self.max_stale is not None and now - self.checked > self.max_stale
+        ):
+            raise Retryable("auth_roles_stale", "Role policy synchronization is stale")
+        choice = self.latest if now >= self.latest.effective_at else self.current
+        if choice is None or now < choice.effective_at:
+            raise Retryable("auth_roles_unavailable", "No active role policy")
+        return choice
+
+
+@dataclass(frozen=True, slots=True)
+class _RolesV2Source(SignedFeed[RolePolicyV2]):
+    _prefix = b"leap-roles-v2\0"
+    max_stale: int | None = field(default=None, kw_only=True)
+
+    def _verify(self, data: bytes, app: str, now: int) -> RolePolicyV2:
+        return verify_roles_v2(data, self.public_key, app=app, now=now)
+
+    def read(self, app: str, check: Callable[[str], None], *, force: bool) -> _RolesV2Schedule:
+        current, latest, checked, _ = self._load(app, check, force=force, cache_only=False)
+        return _RolesV2Schedule(current, latest, checked, self.max_stale)
+
+    def read_cached(self, app: str) -> _RolesV2Schedule:
+        current, latest, checked, _ = self._load(app, lambda _: None, force=False, cache_only=True)
+        return _RolesV2Schedule(current, latest, checked, self.max_stale)
+
+
 class SharedState:
     """Two independently monotonic schedules. Network IO never holds the request lock."""
 
@@ -198,6 +302,8 @@ class SharedState:
         self.selection, self.roster = trust.sources()
         self._schedules: dict[PublicConfig, Schedule] = {}
         self._floor: dict[PublicConfig, int] = {}
+        self._roles_v2: _RolesV2Schedule | None = None
+        self._roles_v2_floor = 0
         self._lock = threading.Lock()
 
     def update(self, *, force: bool, cache_only: bool = False) -> None:
@@ -212,6 +318,23 @@ class SharedState:
                     _LOG.warning("Shared %s unavailable for %s", type(source).__name__, self.app)
                 continue
             with self._lock:
+                if isinstance(source, _RolesV2Source):
+                    assert isinstance(schedule, _RolesV2Schedule)
+                    current_v2 = self._roles_v2
+                    if current_v2 and (
+                        schedule.revision < current_v2.revision
+                        or (
+                            schedule.revision == current_v2.revision
+                            and (
+                                schedule.latest != current_v2.latest
+                                or schedule.checked < current_v2.checked
+                            )
+                        )
+                    ):
+                        continue
+                    self._roles_v2 = schedule
+                    continue
+                assert isinstance(schedule, Schedule)
                 current = self._schedules.get(source)
                 if current and (
                     schedule.revision < current.revision
@@ -245,6 +368,18 @@ class SharedState:
             return 1, "seed"
         return selected.revision, source
 
-    def policy(self) -> RolePolicy | None:
+    def policy(self) -> RolePolicy | RolePolicyV2 | None:
+        if isinstance(self.roster, _RolesV2Source):
+            with self._lock:
+                if self._roles_v2 is None:
+                    return None
+                try:
+                    selected = self._roles_v2.active(int(time.time()))
+                except Retryable:
+                    return None
+                if selected.revision < self._roles_v2_floor:
+                    return None
+                self._roles_v2_floor = selected.revision
+                return selected
         selected, _ = self._active(self.roster)
         return selected if isinstance(selected, RolePolicy) else None

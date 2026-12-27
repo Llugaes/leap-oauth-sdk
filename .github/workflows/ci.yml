@@ -23,3 +23,10 @@ jobs:
       - run: bash scripts/check.sh
         env:
           UV_PYTHON: ${{ matrix.python-version }}
+      - name: Check role console
+        if: matrix.python-version == '3.12'
+        working-directory: apps/role-console
+        run: |
+          uv run --locked --extra dev ruff check role_console tests
+          uv run --locked --extra dev ruff format --check role_console tests
+          uv run --locked --extra dev python -m pytest -q

@@ -85,6 +85,14 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 - 对已通过本人认证的员工调用 `runtime.roles(user, platform_owner=proof, local_owner=owner, local_developer=dev, exclude_developer=excluded)`。平台证明应取当次验证结果。中央 Owner 和本地 Owner 均有业务 Owner 身份。排除只作用于继承的开发者，本地独立授予的开发者由业务自行管理。业务决定开发者可以做哪些操作。机器、委托、平台管理及数据归属继续按原专用证明检查。
 - 管理业务成员时只改本地记录。将开发者排除项单独存入业务持久层或应用规则，按请求合并中央名单。授权写入前再次检查身份与角色。换源前校对应用排除项和本地授权使用的来源与账号。
 
+#### 长期角色名单
+
+从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。
+
+v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后仅使用当次平台证明和业务授权。此选项无法识别一直返回相同旧版的站点。
+
+管理员可部署独立的[角色管理服务](apps/role-console/README.md)，通过页面管理中央名单和业务例外。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
+
 ### 显式签名清单与本地 Provider
 
 把以下字段写入 JSON。时间使用 UTC Unix 秒，应用名精确匹配，版本支持 `X.Y.Z` 和 `X.Y.Z.devN`。先发布当前来源的有效清单，确认所有实例能读取它，再提高 revision 并设置新的来源和生效时间。
