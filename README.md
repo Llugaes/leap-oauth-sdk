@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前候选版本为 **`0.6.0.dev7`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前预发行版为 **`0.6.0.dev7`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
