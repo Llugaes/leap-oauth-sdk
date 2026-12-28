@@ -2,7 +2,7 @@
 
 const $ = selector => document.querySelector(selector);
 const state = {
-  data: null, tab: "central", app: "", selection: null, busy: false,
+  data: null, tab: "central", selection: null, busy: false,
   request: 0, search: 0, timer: 0, notice: 0, editing: false, draft: null
 };
 const actions = {
@@ -11,11 +11,9 @@ const actions = {
   "exclude-dev": "排除 Dev", "inherit-dev": "恢复继承"
 };
 const tabs = {
-  central: ["中央名单", "中央 Owner 适用于所有接入业务。Dev 默认继承，各业务可单独调整。"],
-  app: ["业务例外", "在所选业务中追加角色、排除 Dev 或恢复继承。业务内部独立授权由原后台管理。"],
+  central: ["中央名单", "各业务自行决定中央 Owner 和 Dev 的权限。"],
   log: ["变更记录", "最近 100 次名单变更，时间按当前设备时区显示。"]
 };
-const empty = {owners: [], developers: [], exclude_developers: []};
 
 function el(tag, value, css) {
   const node = document.createElement(tag);
@@ -87,11 +85,6 @@ async function reload() {
     const data = await api("roster");
     if (id !== state.request) return;
     state.data = data;
-    if (!data.central && state.tab === "central") state.tab = "app";
-    const selector = $("#application");
-    selector.replaceChildren(...Object.entries(data.applications).map(([name, title]) => new Option(title, name)));
-    if (Object.hasOwn(data.applications, state.app)) selector.value = state.app;
-    state.app = selector.value;
     $("#entry").hidden = true;
     $("nav").hidden = $("#workspace").hidden = $("#account").hidden = false;
     $("#username").textContent = label(data.me);
@@ -115,42 +108,24 @@ async function reload() {
 function membership(key) {
   const data = state.data;
   const rules = data.rules;
-  const local = state.tab === "app" ? rules.apps[state.app] || empty : empty;
   return {
-    platform: data.platform_owner && key === data.me.key,
-    owner: rules.owners.includes(key), dev: rules.developers.includes(key),
-    localOwner: local.owners.includes(key), localDev: local.developers.includes(key),
-    excluded: local.exclude_developers.includes(key)
+    owner: rules.owners.includes(key), dev: rules.developers.includes(key)
   };
 }
 function roles(m) {
   const items = [];
-  if (m.platform) items.push(["Owner", "平台"]);
   if (m.owner) items.push(["Owner", "中央"]);
-  if (m.localOwner) items.push(["Owner", "业务追加"]);
-  if (m.excluded) items.push(["已排除 Dev", "业务例外"]);
-  else if (m.localDev) items.push(["Dev", "业务追加"]);
-  else if (m.dev) items.push(["Dev", state.tab === "app" ? "中央继承" : "中央"]);
+  if (m.dev) items.push(["Dev", "中央"]);
   return items;
 }
 function options(m, editing) {
   const choices = [];
   if (!editing) {
-    if (state.tab === "central") {
-      if (!m.owner && !m.platform) choices.push("add-owner");
-      if (!m.dev) choices.push("add-dev");
-    } else {
-      if (!m.localOwner && !m.owner && !m.platform) choices.push("add-owner");
-      if (!m.localDev) choices.push("add-dev");
-      if (m.dev && !m.excluded) choices.push("exclude-dev");
-    }
-  } else if (state.tab === "central") {
+    if (!m.owner || !state.data.people[state.selection?.key]?.account) choices.push("add-owner");
+    if (!m.dev) choices.push("add-dev");
+  } else {
     if (m.owner) choices.push("remove-owner");
     if (m.dev) choices.push("remove-dev");
-  } else {
-    if (m.localOwner) choices.push("remove-owner");
-    if (m.excluded || m.localDev) choices.push("inherit-dev");
-    if (m.dev && !m.excluded) choices.push("exclude-dev");
   }
   return choices;
 }
@@ -163,13 +138,7 @@ function table(headers, style) {
 }
 function renderMembers(query) {
   const data = state.data;
-  const business = state.tab === "app";
-  const local = business ? data.rules.apps[state.app] || empty : empty;
-  const keys = new Set([
-    ...(data.platform_owner ? [data.me.key] : []),
-    ...data.rules.owners, ...local.owners, ...data.rules.developers, ...local.developers,
-    ...local.exclude_developers
-  ]);
+  const keys = new Set([...data.rules.owners, ...data.rules.developers]);
   const body = table(["成员", "角色与来源", "账号", "操作"], "members");
   for (const key of keys) {
     const person = key === data.me.key ? data.me : data.people[key];
@@ -193,12 +162,10 @@ function renderMembers(query) {
       button.setAttribute("aria-label", "管理 " + label(person));
       button.onclick = () => openEditor(person);
       cell.append(button);
-    } else cell.append(el("small", m.platform ? "平台维护" : "中央维护"));
+    } else cell.append(el("small", "中央维护"));
   }
   if (!body.rows.length) $("#table").replaceChildren(el("p", keys.size ? "没有符合筛选条件的成员" : "当前名单为空", "empty"));
-  const count = business ? new Set([...local.owners, ...local.developers, ...local.exclude_developers]).size : 0;
-  $("#summary").textContent = "显示 " + body.rows.length + " / " + keys.size + " 位成员" +
-    (business ? " · " + count + " 人有业务例外" : "");
+  $("#summary").textContent = "显示 " + body.rows.length + " / " + keys.size + " 位成员";
 }
 function matches(person, query) {
   return [person.name, person.email, person.account, person.key].some(value => value?.toLowerCase().includes(query));
@@ -211,7 +178,7 @@ function renderEvents(query) {
     row.insertCell().textContent = new Date(entry.at * 1000).toLocaleString("zh-CN", {hour12: false});
     row.insertCell().append(member(entry.person));
     row.insertCell().textContent = actions[entry.action];
-    row.insertCell().textContent = state.data.applications[entry.scope] || "中央名单";
+    row.insertCell().textContent = entry.scope === "central" ? "中央名单" : (state.data.applications[entry.scope] || entry.scope);
     row.insertCell().textContent = label(entry.actor);
   }
   if (!body.rows.length) $("#table").replaceChildren(el("p", "暂无匹配的记录", "empty"));
@@ -226,9 +193,8 @@ function render() {
   }
   $("#title").textContent = tabs[tab][0];
   $("#hint").textContent = tabs[tab][1];
-  $("#application").hidden = tab !== "app";
   $("#add").hidden = $("#role").hidden = tab === "log";
-  $("#add").textContent = tab === "app" ? "设置例外" : "添加成员";
+  $("#add").textContent = "添加成员";
   const query = $("#filter").value.toLowerCase().trim();
   if (tab === "log") renderEvents(query);
   else renderMembers(query);
@@ -239,10 +205,10 @@ function openEditor(person) {
   state.editing = Boolean(person);
   state.draft = {
     revision: state.data.revision, operator: state.data.me.key,
-    scope: state.tab === "central" ? "central" : state.app
+    scope: "central"
   };
   $("#editorTitle").textContent = (person ? "管理成员" : $("#add").textContent) + " · " +
-    (state.tab === "app" ? state.data.applications[state.app] : "中央名单");
+    "中央名单";
   $("#query").value = "";
   message("#problem");
   if (person) selectPerson(person);
@@ -270,25 +236,25 @@ function selectPerson(person) {
   $("#again").hidden = state.editing;
   $("#selected").replaceChildren(member(person, true));
   const choices = options(membership(person.key), state.editing);
-  $("#action").replaceChildren(...choices.map(key => new Option(actions[key], key)));
+  $("#action").replaceChildren(...choices.map(key => new Option(
+    key === "add-owner" && membership(person.key).owner ? "补充 Owner 资料" : actions[key], key
+  )));
   updateImpact();
   $("#action").focus();
 }
 function updateImpact() {
   const action = $("#action").value;
-  const m = membership(state.selection.key);
-  const app = state.tab === "app" ? state.data.applications[state.app] : "";
+  const attaching = action === "add-owner" && membership(state.selection.key).owner;
   const impact = {
-    "add-owner": app ? "仅在 " + app + " 追加 Owner。" : "此人将拥有所有接入业务的 Owner 资格。名单管理权单独配置。",
-    "remove-owner": app ? "只移除此业务追加的 Owner。平台和中央授权仍然有效。" : "移除所有业务继承的这份 Owner 授权。平台及业务独立授权仍然有效。",
-    "add-dev": app ? "在 " + app + " 独立授予 Dev，清除之前的排除设置。" : "各业务将默认继承 Dev，已有排除设置继续生效。",
-    "remove-dev": "移除各业务继承的 Dev。业务独立授予的 Dev 继续生效。",
-    "exclude-dev": "仅在 " + app + " 排除继承的 Dev，并清除本页追加的 Dev。",
-    "inherit-dev": "清除此处设置的 Dev 例外。" + (m.dev ? "恢复继承中央 Dev。" : "当前此人不在中央 Dev 名单中。")
+    "add-owner": "此人将获得中央 Owner 资格。名单管理权单独配置。",
+    "remove-owner": "移除中央 Owner 授权。业务独立授权继续生效。",
+    "add-dev": "将此成员加入中央 Dev 名单。",
+    "remove-dev": "移除中央 Dev。业务独立授权继续生效。"
   };
+  if (attaching) impact["add-owner"] = "核对目录身份并关联现有中央 Owner 摘要。";
   $("#actionLabel").textContent = state.editing ? "变更操作" : "授予角色";
   $("#impact").textContent = impact[action] || "该成员已具备可添加的角色。";
-  $("#confirm").textContent = action ? "确认" + actions[action] : "确认添加";
+  $("#confirm").textContent = attaching ? "确认补充资料" : (action ? "确认" + actions[action] : "确认添加");
   $("#confirm").disabled = !action;
   $("#confirm").classList.toggle("danger", /^(remove|exclude)/.test(action));
 }
@@ -365,7 +331,6 @@ for (const button of document.querySelectorAll("nav button")) {
     render();
   };
 }
-$("#application").onchange = event => { message("#toast"); state.app = event.target.value; render(); };
 $("#refresh").onclick = $("#retry").onclick = reload;
 $("#filter").oninput = $("#role").onchange = render;
 $("#add").onclick = () => openEditor(null);

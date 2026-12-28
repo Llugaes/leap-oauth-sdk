@@ -15,7 +15,7 @@
 | 客户端、Bot 和安装授权 | [设备登录、委托和安装资格](#设备登录委托和安装资格) |
 | 浏览器只保留随机 SID，凭据存在业务库 | [服务端会话](#服务端会话) |
 | 后台选择人员 | 按需增加原生目录客户端 |
-| 识别中央最高管理员 | 当前 native 身份上的签名能力检查 |
+| 查询中央名单 | 对已验证的员工调用 `runtime.is_central_owner(user)` 或 `runtime.is_central_developer(user)` |
 | 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
 | Java 后端参考实现 | [Java 接入与跨语言验收](docs/java-integration.md) |
 
@@ -80,14 +80,20 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 服务冷启动先读签名缓存，后台立即拉取，默认每 60 秒更新。短命进程第一次读取会同步检查，缓存有效期内复用已有结果。用 `runtime.configuration_status()` 查看当前来源、版本、角色版本和 SDK 版本。健康接口可附加 `runtime.configuration_headers()`。来源为 `seed` 时使用内置 Sakamoto 校验流程，`remote` 表示已读到远端版本，`cache` 表示复用已验证的配置。
 
 - `provider.jws` 使用下文的来源清单，`apps` 填 `["shared"]`，从版本 2 起递增。共享模式保留版本 1 作为 Sakamoto 离线启动基线，只接受 Sakamoto。切换来源时需使用支持目标来源且已锁定新基线的 SDK，或者使用下文的严格模式。
-- `roles.jws` 使用独立的 Ed25519 密钥、`typ=leap-roles-v1` 和独立版本号。字段为 `revision`、`effective_at`、`expires_at`、`provider`、`owners`、`developers` 和 `apps`。后两份人员名单使用 `role_key(user)` 生成的精确账号摘要。摘要可以被猜测，名单须放在受控的内部站点。存在增量角色或应用规则时，有效期最长七天。续签应使用更高版本并保留应用规则。
-- 角色清单中的 `apps` 是以应用名为键的对象，每个应用提供 `owners`、`developers`、`exclude_developers` 三个列表。空对象表示各应用使用自己的现有授权。角色名单无有效签名或过期时，SDK 只采用当次平台证明和业务自己的授权。
-- 对已通过本人认证的员工调用 `runtime.roles(user, platform_owner=proof, local_owner=owner, local_developer=dev, exclude_developer=excluded)`。平台证明应取当次验证结果。中央 Owner 和本地 Owner 均有业务 Owner 身份。排除只作用于继承的开发者，本地独立授予的开发者由业务自行管理。业务决定开发者可以做哪些操作。机器、委托、平台管理及数据归属继续按原专用证明检查。
-- 管理业务成员时只改本地记录。将开发者排除项单独存入业务持久层或应用规则，按请求合并中央名单。授权写入前再次检查身份与角色。换源前校对应用排除项和本地授权使用的来源与账号。
+- 角色清单使用独立的签名密钥和版本号。`owners`、`developers` 是用 `role_key(user)` 计算的精确账号摘要。摘要可以被猜测，请控制读取范围。新清单的 `apps` 填 `{}`。从 dev12 起，两版清单中的旧应用规则只做格式校验。升级前请在各业务核对旧的追加和排除记录，将仍需要的授权或限制保存在业务内。
 
-#### 中央 Owner 接管
+#### 中央名单与业务授权
 
-在部署信任中显式设置 `SharedTrust(..., central_owners=True)` 后，`runtime.roles(user, platform_owner=...)` 的中央 Owner 仅来自当前验签名单。名单不可用或移除该员工时，旧平台标志不会恢复权限。本地 Owner、应用 Owner 和开发者规则继续独立生效。默认不启用以保留旧客户端行为。`runtime.is_central_owner(user, platform_owner=...)` 只检查中央身份，调用者须先验证本人身份。
+登录完成后，应用可以只查自己的权限表。希望使用中央名单的应用在验证员工本人身份后按需查询。例如，下面的业务采纳中央 Owner，同时保留独立的本地 Owner。Dev 可以由业务单独授予或停止继承。
+
+```python
+is_owner = runtime.is_central_owner(user) or local_owner
+is_dev = local_developer or (runtime.is_central_developer(user) and not exclude_developer)
+```
+
+两项查询只回答当前员工是否在名单中。业务决定哪些操作需要这些权限，在写入前重新检查本人身份、名单和本地权限。仅使用统一登录时，直接沿用业务自己的权限判断。机器和委托请求使用各自的验证入口。
+
+旧接口 `runtime.roles(user, local_owner=..., local_developer=..., exclude_developer=...)` 保留合并中央与本地授权的行为。使用当前名单的部署应设置 `SharedTrust(..., central_owners=True)`。此时名单缺失或人员被移除后，旧的 `platform_owner` 参数无法恢复中央资格。默认配置仍兼容显式传入当次已验证平台证明的旧调用。
 
 受保护的中央 Owner 名单页可使用 `runtime.central_owner_accounts(reader, authority=authority)` 或异步的 `await runtime.central_owner_accounts_async(reader, authority=authority)`。`reader` 为 `DirectoryClient`，authority 必须是精确的 `issuer/feishu/tenant`。响应的版本、租户账号摘要及可选旧 issuer 别名必须与当前验签 v2 名单一致。接口仅用于展示，错误抛出 `OAuthSDKError`，不得用于授权。
 
@@ -97,11 +103,11 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 
 #### 长期角色名单
 
-从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。
+从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。v1 的签名类型为 `leap-roles-v1`，含成员或旧规则时最多有效七天，兼容服务负责续签。
 
 v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后仅使用当次平台证明和业务授权。此选项无法识别一直返回相同旧版的站点。
 
-管理员可部署独立的[角色管理服务](apps/role-console/README.md)，通过页面管理中央名单和业务例外。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
+管理员可部署独立的[角色管理服务](apps/role-console/README.md)，通过页面管理中央 Owner 和 Dev。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
 
 ### 显式签名清单与本地 Provider
 
@@ -447,7 +453,7 @@ from leap_oauth_sdk.native import grant_matches
 
 ### 最高管理员与安装资格
 
-完整验证当前直接用户 access 后，调用 `native.is_platform_owner(identity)` 判断 Sakamoto 签名的 `sakamoto_platform_owner` 能力。业务可据此使用中央最高管理员，无需复制 Owner ID 或新增目录查询凭据。调用前要为本请求验票，不长期缓存该身份或 Owner 布尔值；撤销受现有短票到期与正常刷新约束。
+完整验证当前直接用户 access 后，调用 `native.is_platform_owner(identity)` 判断 Sakamoto 签名的 `sakamoto_platform_owner` 能力。这是旧平台证明。需要当前中央名单的应用应使用上文的 `runtime.is_native_owner(identity)`。调用前要为本请求验票，不长期缓存该身份或 Owner 布尔值；撤销受现有短票到期与正常刷新约束。
 
 Bot/OBO、带 actor 的身份和 probe 不能使用此 Owner 能力。`is_platform_owner_probe(identity)` 判断独立的 `sakamoto_platform_owner_probe`，只能由 `required_purpose="entitlement_probe"` verifier 在允许的非嵌套 OBO 探测路径使用。它只影响安装资格，不能授予业务访问或 Owner 角色。
 

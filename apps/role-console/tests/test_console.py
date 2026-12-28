@@ -94,55 +94,102 @@ async def test_signed_login_edit_search_publish_and_revoke(
         data = await until_published(client, 1)
         assert data["platform_owner"] and data["me"]["account"] == ACCOUNT
         person = await find(client)
+        assert (
+            await client.post("/api/changes", json=change(person, 1, scope="alpha"))
+        ).status_code == 403
         user = User(AUTHORITY, person["account"])
         stored = User(ISSUER, person["account"])
         assert person["key"] == role_key(user)
-        for seq, (scope, action, expected) in enumerate(
+        for seq, (action, expected) in enumerate(
             [
-                ("central", "add-dev", (True, True, False, False)),
-                ("alpha", "exclude-dev", (False, True, False, False)),
-                ("central", "add-owner", (False, True, True, True)),
-                ("alpha", "inherit-dev", (True, True, True, True)),
-                ("central", "remove-owner", (True, True, False, False)),
-                ("beta", "add-dev", (True, True, False, False)),
-                ("central", "remove-dev", (False, True, False, False)),
-                ("alpha", "add-owner", (False, True, True, False)),
-                ("alpha", "remove-owner", (False, True, False, False)),
-                ("beta", "inherit-dev", (False, False, False, False)),
+                ("add-dev", (True, True, False, False)),
+                ("add-owner", (True, True, True, True)),
+                ("remove-dev", (False, False, True, True)),
             ],
             start=1,
         ):
-            body = change(person, seq, action, scope)
-            response = await client.post("/api/changes", json=body)
+            response = await client.post("/api/changes", json=change(person, seq, action))
             assert response.status_code == 200, response.text
             data = await until_published(client, seq + 1)
             assert len(data["events"]) == seq
-            assert data["events"][0]["action"] == action
-            assert set(data["people"]) <= {person["key"]}
             assert role_key(stored) not in str(data["rules"])
-            for v in (1, 2):
-                a, b = [runtime(publisher, tmp_path / f"read{seq}", app, v) for app in APPS]
+            for version in (1, 2):
+                a, b = [runtime(publisher, tmp_path / f"read{seq}", app, version) for app in APPS]
                 assert (
                     a.roles(user).developer,
                     b.roles(user).developer,
                     a.roles(user).owner,
                     b.roles(user).owner,
                 ) == expected
-                assert a.roles(user, local_owner=True).owner
-                assert b.roles(user, platform_owner=True).owner
-                assert a.roles(User(AUTHORITY + "/other", user.account)).owner is False
                 if paired:
                     assert a.roles(stored) == a.roles(user)
-                    assert b.roles(stored) == b.roles(user)
-                    assert a.is_central_owner_key(role_key(stored)) == a.roles(user).central_owner
                 else:
-                    assert not a.roles(stored).owner and not b.roles(stored).developer
-            for name in ("roles.jws", "roles-v2.jws"):
-                assert b"Same Name" not in (publisher.directory / name).read_bytes()
-        assert data["rules"] == {"owners": [], "developers": [], "apps": {}}
-        assert data["people"] == {}
+                    assert not a.roles(stored).owner
+        denied = await client.post("/api/changes", json=change(person, 4, "remove-owner"))
+        assert denied.status_code == 409
+        assert (await client.get("/api/roster")).json()["revision"] == 4
+        assert data["rules"]["owners"] == [person["key"]]
         assert (await client.post("/auth/logout")).status_code == 303
         assert (await client.get("/api/roster")).status_code == 401
+
+
+async def test_startup_migrates_historical_overlays(upstream_identity, publisher):
+    issuer, identity = upstream_identity
+    rules = {
+        "owners": [],
+        "developers": [],
+        "apps": {"alpha": {"owners": [], "developers": [], "exclude_developers": []}},
+    }
+    old = publisher.roster.sign(rules, 1, int(time.time()), legacy=False)
+    with publisher.roster.transaction(write=True) as db:
+        db.execute("UPDATE policies SET document=? WHERE revision=1", (old,))
+    async with running(identity, publisher, Access(ORIGIN, APPS)) as client:
+        await login(client, issuer)
+        data = await until_published(client, 2)
+        assert data["rules"]["apps"] == {}
+        from role_console.roster import rules_from_verified
+
+        for filename in ("roles.jws", "roles-v2.jws"):
+            assert rules_from_verified((publisher.directory / filename).read_bytes())["apps"] == {}
+
+
+@pytest.mark.parametrize("paired", [True])
+async def test_imported_owner_is_linked_only_after_fresh_directory_selection(
+    upstream_identity, publisher
+):
+    issuer, identity = upstream_identity
+    legacy = role_key(User(ISSUER, "feishu:user_id:AliceTwo"))
+    unknown = "f" * 64
+    rules = {"owners": [legacy, unknown], "developers": [], "apps": {}}
+    signed = publisher.roster.sign(rules, 1, int(time.time()), legacy=False)
+    with publisher.roster.transaction(write=True) as db:
+        db.execute("UPDATE policies SET document=? WHERE revision=1", (signed,))
+    async with running(identity, publisher, Access(ORIGIN, APPS)) as client:
+        await login(client, issuer)
+        person = await find(client)
+        body = change(person, 1, "add-owner")
+        assert (
+            await client.post("/api/changes", json={**body, "fingerprint": "0" * 64})
+        ).status_code == 403
+        assert (await client.post("/api/changes", json=body)).status_code == 200
+        data = await until_published(client, 2)
+        assert person["key"] in data["rules"]["owners"] and legacy not in data["rules"]["owners"]
+        assert (
+            await client.post("/api/changes", json=change(person, 2, "remove-owner"))
+        ).status_code == 409
+        people = (await client.post("/api/people", json={"query": "Same Name"})).json()
+        assert (
+            await client.post("/api/changes", json=change(people[0], 2, "add-owner"))
+        ).status_code == 200
+        assert (
+            await client.post("/api/changes", json=change(person, 3, "remove-owner"))
+        ).status_code == 200
+        with publisher.roster.transaction() as db:
+            from role_console.roster import rules_from_verified
+
+            owners = rules_from_verified(publisher.roster.latest(db)["document"])["owners"]
+            assert person["key"] not in owners and legacy not in owners
+            assert unknown in owners and people[0]["key"] in owners
 
 
 async def test_conflicts_revoked_directory_and_browser_protection(upstream_identity, publisher):
@@ -161,7 +208,7 @@ async def test_conflicts_revoked_directory_and_browser_protection(upstream_ident
             (dict(fingerprint="b" * 64), 403),
             (dict(account=ACCOUNT), 403),
             (dict(owners=[]), 422),
-            (dict(action="exclude-dev", scope="alpha"), 409),
+            (dict(action="exclude-dev", scope="alpha"), 422),
         ]:
             result = await client.post("/api/changes", json={**body, **replacement})
             assert result.status_code == status
@@ -183,8 +230,9 @@ async def test_no_role_escalation_and_independent_operator(upstream_identity, pu
     issuer, identity = upstream_identity
     issuer.claims["sakamoto_platform_owner"] = False
     key = role_key(User(AUTHORITY, ACCOUNT))
-    async with running(identity, publisher, Access(ORIGIN, APPS, frozenset([key]))) as client:
+    async with running(identity, publisher, Access(ORIGIN, operators=frozenset([key]))) as client:
         await login(client, issuer)
+        assert (await client.get("/api/roster")).json()["applications"] == {}
         people = (await client.post("/api/people", json={"query": "Same Name"})).json()
         own = people[0]
         assert own["key"] == key
@@ -200,20 +248,12 @@ async def test_no_role_escalation_and_independent_operator(upstream_identity, pu
     access = Access(ORIGIN, APPS, managers={"alpha": frozenset([key])})
     async with running(identity, publisher, access) as client:
         await login(client, issuer)
-        data = (await client.get("/api/roster")).json()
-        assert not data["central"] and data["applications"] == {"alpha": "Alpha"}
-        assert data["events"] == []
-        person = await find(client)
-        for scope in ("central", "beta"):
-            response = await client.post("/api/changes", json=change(person, 2, scope=scope))
-            assert response.status_code == 403
-        response = await client.post("/api/changes", json=change(own, 2, "remove-owner", "alpha"))
-        assert response.status_code == 409
-        response = await client.post("/api/changes", json=change(person, 2, scope="alpha"))
-        assert response.status_code == 200
-        data = await until_published(client, 3)
-        assert data["rules"]["owners"] == [key]
-        assert [e["scope"] for e in data["events"]] == ["alpha"]
+        assert (await client.get("/api/roster")).status_code == 403
+        assert (await client.post("/api/people", json={"query": "Same Name"})).status_code == 403
+        for scope in ("central", "alpha", "beta"):
+            assert (
+                await client.post("/api/changes", json=change(own, 2, scope=scope))
+            ).status_code == 403
 
 
 async def test_worker_auto_renewal_only_changes_legacy(upstream_identity, publisher, monkeypatch):

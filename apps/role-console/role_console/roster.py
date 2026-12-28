@@ -14,9 +14,7 @@ from leap_oauth_sdk import ConfigurationError
 from leap_oauth_sdk.shared import verify_roles, verify_roles_v2
 from pydantic import BaseModel, ConfigDict, Field
 
-type Action = Literal[
-    "add-owner", "remove-owner", "add-dev", "remove-dev", "exclude-dev", "inherit-dev"
-]
+type Action = Literal["add-owner", "remove-owner", "add-dev", "remove-dev"]
 
 
 class Change(BaseModel):
@@ -39,56 +37,20 @@ class Conflict(Exception):
     """The displayed snapshot no longer permits this action."""
 
 
-def edit(rules: dict, change: Change) -> None:
-    """Edit only the requested source. An app can never override a global owner."""
-    key, scope, action = change.key, change.scope, change.action
-    central = scope == "central"
-    if central and action in {"exclude-dev", "inherit-dev"}:
-        raise Conflict("请先选择业务。")
-    target = (
-        rules
-        if central
-        else rules["apps"].setdefault(
-            scope, {"owners": [], "developers": [], "exclude_developers": []}
-        )
-    )
-    before = {field: set(values) for field, values in target.items() if field != "apps"}
-
-    def set_member(field: str, enabled: bool) -> None:
-        members = set(target[field])
-        if enabled:
-            members.add(key)
-        else:
-            members.discard(key)
-        target[field] = sorted(members)
-
-    if action.endswith("-owner"):
-        set_member("owners", action == "add-owner")
-    elif central:
-        set_member("developers", action == "add-dev")
+def edit(members: set[str], change: Change, stored_key: str | None) -> list[str]:
+    keys = {change.key}
+    if stored_key:
+        keys.add(stored_key)
+    if change.grant:
+        members.update(keys)
     else:
-        if action == "remove-dev":
-            raise Conflict("请选择排除或恢复继承。")
-        if action == "exclude-dev" and key not in rules["developers"]:
-            raise Conflict("只能排除当前继承的 Dev。")
-        set_member("developers", action == "add-dev")
-        set_member("exclude_developers", action == "exclude-dev")
-    if all(members == set(target[field]) for field, members in before.items()):
-        raise Conflict("该成员已经处于此状态。")
-    if not central and not any(target.values()):
-        del rules["apps"][scope]
+        members.difference_update(keys)
+    return sorted(members)
 
 
 def rules_from_verified(raw: bytes) -> dict:
     payload = jwt.decode(raw, options={"verify_signature": False})
     return {name: payload[name] for name in ("owners", "developers", "apps")}
-
-
-def member_lists(rules: dict):
-    yield rules["owners"]
-    yield rules["developers"]
-    for overlay in rules["apps"].values():
-        yield from overlay.values()
 
 
 class Roster:
@@ -126,6 +88,7 @@ class Roster:
             if policy.effective_at > now:
                 raise ConfigurationError("Cannot activate a future role policy")
             rules = rules_from_verified(seed)
+            rules["apps"] = {}
             revision = policy.revision
         else:
             revision = 1
@@ -169,6 +132,8 @@ class Roster:
         *,
         stored_key: str | None = None,
     ) -> int:
+        if change.scope != "central":
+            raise Conflict("只能修改中央名单。")
         with self.transaction(write=True) as db:
             row = self.latest(db)
             if row["revision"] != change.revision:
@@ -184,18 +149,31 @@ class Roster:
                     raise Conflict("成员的身份来源已变化，请先核对配置。")
                 stored_key = stored["stored_key"]
             elif stored_key:
-                # An imported hash cannot be linked to a second identity by guessing.
                 if (
                     change.key == stored_key
                     or db.execute(
                         "SELECT 1 FROM people WHERE key=? OR stored_key=?", (stored_key, stored_key)
                     ).fetchone()
-                    or any(change.key in keys or stored_key in keys for keys in member_lists(rules))
                 ):
                     raise Conflict("历史身份记录有冲突，请先核对已有授权。")
-            edit(rules, change)
-            if stored_key:
-                edit(rules, change.model_copy(update={"key": stored_key}))
+            if change.action == "remove-owner":
+                if not stored:
+                    raise Conflict("请先通过目录核实此 Owner 的身份。")
+                remaining = set(rules["owners"]) - {change.key, stored_key}
+                verified_remaining = False
+                for identity in db.execute("SELECT key, stored_key FROM people"):
+                    if identity["key"] != change.key and remaining.intersection(identity):
+                        verified_remaining = True
+                        break
+                if not verified_remaining:
+                    raise Conflict("至少保留一位身份已核实的中央 Owner。")
+            field = "owners" if change.action.endswith("owner") else "developers"
+            attaching = change.grant and not stored and person is not None
+            if (change.key in rules[field]) == change.grant and not attaching:
+                raise Conflict("该成员已经处于此状态。")
+            rules[field] = edit(set(rules[field]), change, stored_key)
+            # Preserve previous signed documents and audit events, but stop issuing overlays.
+            rules["apps"] = {}
             if person:
                 db.execute(
                     "INSERT INTO people VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE "
@@ -237,9 +215,10 @@ class Roster:
                 for row in db.execute("SELECT stored_key FROM people WHERE stored_key IS NOT NULL")
             }
             keys = set()
-            for members in member_lists(rules):
-                members[:] = [key for key in members if key not in paired]
-                keys.update(members)
+            rules["apps"] = {}
+            for field in ("owners", "developers"):
+                rules[field] = [key for key in rules[field] if key not in paired]
+                keys.update(rules[field])
             people = {key: {"key": key} for key in keys}
             for row in db.execute("SELECT key, profile FROM people"):
                 if row["key"] in keys:

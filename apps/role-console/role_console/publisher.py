@@ -49,6 +49,86 @@ class Publisher:
         self.error = False
         self.exported = 0
 
+    def _retire_overlays(self) -> None:
+        """Replace known legacy overlays without replaying a staged old document."""
+        now = int(time.time())
+        with self.roster.transaction() as db:
+            row = self.roster.latest(db)
+            state = db.execute("SELECT * FROM delivery").fetchone()
+            current, active, pending = row["document"], state["active"], state["pending"]
+            # Roster.latest already verified the current v2 document.
+            rules = rules_from_verified(current)
+            legacy_files = [raw for raw in (active, pending) if raw]
+            versions = [
+                verify_roles(raw, self.roster.public_key, app="console", now=0)
+                for raw in legacy_files
+            ]
+            if any(doc.effective_at > now for doc in versions):
+                raise ConfigurationError("Publication clock moved backwards")
+            if not rules["apps"]:
+                if not self.legacy and not pending:
+                    return
+                if not any(rules_from_verified(raw)["apps"] for raw in legacy_files):
+                    return
+                if (
+                    pending
+                    and state["target"] == row["revision"]
+                    and rules_from_verified(pending) == rules
+                    and (not active or versions[-1].revision > versions[0].revision)
+                ):
+                    # A clean replacement is already staged. Retry the exact bytes.
+                    return
+            for name, known in (("roles-v2.jws", None), ("roles.jws", (active, pending))):
+                path = self.directory / name
+                if path.exists():
+                    raw = path.read_bytes()
+                    if known is None:
+                        verify_roles_v2(raw, self.roster.public_key, app="console", now=0)
+                        found = db.execute(
+                            "SELECT 1 FROM policies WHERE document=?", (raw,)
+                        ).fetchone()
+                    else:
+                        found = raw in known
+                    if not found:
+                        raise ConfigurationError("Unknown publication requires reconciliation")
+            # v1 can be ahead due to renewal, or behind after several rapid edits.
+            revision = row["revision"] + 1
+            legacy_revision = max((doc.revision for doc in versions), default=1) + 1
+
+        seen = self.mirror.read() if self.mirror else active
+        if self.mirror and seen != active and (pending is None or seen != pending):
+            raise MirrorError("mirror_revision_conflict")
+        if self.mirror:
+            base = (
+                verify_roles(seen, self.roster.public_key, app="console", now=0).revision
+                if seen
+                else 1
+            )
+            if legacy_revision != base + 1:
+                raise MirrorError("mirror_revision_gap")
+
+        rules["apps"] = {}
+        canonical = self.roster.sign(rules, revision, now, legacy=False)
+        replacement = (
+            self.roster.sign(rules, legacy_revision, now, legacy=True) if self.legacy else None
+        )
+        with self.roster.transaction(write=True) as db:
+            latest = self.roster.latest(db)
+            state = db.execute("SELECT * FROM delivery").fetchone()
+            if (latest["document"], state["active"], state["pending"]) != (
+                current,
+                active,
+                pending,
+            ):
+                raise ConfigurationError("Roster changed during migration")
+            if pending and not self.legacy:
+                raise ConfigurationError("Resolve the outstanding v1 publication first")
+            db.execute("INSERT INTO policies VALUES(?, ?, NULL)", (revision, canonical))
+            db.execute(
+                "UPDATE delivery SET active=?, pending=?, target=?",
+                (seen, replacement, revision if replacement else None),
+            )
+
     def _export(self, raw: bytes, *, legacy: bool) -> None:
         path = self.directory / ("roles.jws" if legacy else "roles-v2.jws")
         check = verify_roles if legacy else verify_roles_v2
@@ -82,14 +162,18 @@ class Publisher:
                 if old.effective_at > now:
                     raise ConfigurationError("Publication clock moved backwards")
                 old_revision = old.revision
-                if state["included"] == row["revision"] and old.expires_at > now:
+                if (
+                    state["included"] == row["revision"]
+                    and old.expires_at > now
+                    and not rules_from_verified(previous)["apps"]
+                ):
                     self._export(previous, legacy=True)
                     if not pending and old.expires_at > now + 2 * 86400:
                         return row["revision"], previous, None
             if not pending:
-                pending = self.roster.sign(
-                    rules_from_verified(row["document"]), old_revision + 1, now, legacy=True
-                )
+                rules = rules_from_verified(row["document"])
+                rules["apps"] = {}
+                pending = self.roster.sign(rules, old_revision + 1, now, legacy=True)
                 db.execute("UPDATE delivery SET pending=?, target=?", (pending, row["revision"]))
             return row["revision"], previous, pending
 
@@ -124,6 +208,7 @@ class Publisher:
         with self._lock:
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
+                self._retire_overlays()
                 # A recovered draft or a concurrent change may require a second publication.
                 for _ in range(3):
                     revision, previous, pending = self._prepare()

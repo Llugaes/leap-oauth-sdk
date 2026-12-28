@@ -152,7 +152,8 @@ def test_browser_permissions(service, width, tmp_path):
         page.get_by_role("link", name="登录").click()
         find = page.locator
         expect(find("#username")).to_have_text("李文清")
-        expect(find("#table")).to_contain_text("平台维护")
+        expect(find("#table")).to_contain_text("当前名单为空")
+        assert find('[data-tab="app"]').count() == 0
 
         def screenshot(name):
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -211,29 +212,18 @@ def test_browser_permissions(service, width, tmp_path):
         find("#role").select_option("all")
         expect(find("#status")).to_contain_text("已发布")
         screenshot("central")
-        find('[data-tab="app"]').click()
-        row = find("tbody tr").filter(has_text="nan.lin2@")
-        row.get_by_role("button").click()
-        submit("exclude-dev")
-        expect(row).to_contain_text("已排除")
-        find("#application").select_option("beta")
-        expect(row).to_contain_text("继承")
         add("林楠", "lin.nan@", "add-owner")
-        expect(find("#table")).to_contain_text("业务追加 Owner")
-        find("#application").select_option("alpha")
-        expect(find("#table")).not_to_contain_text("lin.nan@")
-        expect(find("#status")).to_contain_text("已发布")
-        screenshot("exceptions")
-        row.get_by_role("button").click()
-        submit("inherit-dev")
-        expect(row).to_contain_text("继承")
-        find('[data-tab="central"]').click()
         for email, action in [("he.shu@", "remove-owner"), ("su.qiao@", "remove-dev")]:
             find("tbody tr").filter(has_text=email).get_by_role("button").click()
             submit(action)
             expect(find("#table")).not_to_contain_text(email)
+        find("tbody tr").filter(has_text="lin.nan@").get_by_role("button").click()
+        find("#action").select_option("remove-owner")
+        find("#confirm").click()
+        expect(find("#error")).to_have_text("至少保留一位身份已核实的中央 Owner。")
+        assert pub.roster.snapshot()["revision"] == 8
         find('[data-tab="log"]').click()
-        expect(find("tbody tr")).to_have_count(9)
+        expect(find("tbody tr")).to_have_count(7)
         page.reload()
         expect(find("#table")).to_contain_text("nan.lin2@")
         expect(find("#table")).not_to_contain_text("he.shu@")
@@ -244,7 +234,7 @@ def test_browser_permissions(service, width, tmp_path):
         assert logout.value.status == 303
         expect(page.get_by_role("link", name="登录")).to_be_visible()
         assert not errors
-        assert issuer.revoked and pub.exported == 10
+        assert issuer.revoked and pub.exported == 8
         receipt = dict(
             width=width,
             revision=pub.exported,
@@ -252,4 +242,38 @@ def test_browser_permissions(service, width, tmp_path):
             events=[event["action"] for event in pub.roster.snapshot()["events"]],
         )
         (out / f"qa-{width}.json").write_text(json.dumps(receipt), "utf8")
+        browser.close()
+
+
+def test_browser_attach_imported_owner(service):
+    from leap_oauth_sdk import User, role_key
+
+    origin, issuer, pub = service
+    account = "feishu:user_id:lin.nan"
+    key = role_key(User(auth.AUTHORITY, account))
+    rules = {"owners": [key], "developers": [], "apps": {}}
+    raw = pub.roster.sign(rules, 1, int(time.time()), legacy=False)
+    with pub.roster.transaction(write=True) as db:
+        db.execute("UPDATE policies SET document=? WHERE revision=1", (raw,))
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, executable_path=os.getenv("HEADLESS_SHELL"))
+        page = browser.new_page(ignore_https_errors=True)
+        page.set_default_timeout(6000)
+        page.goto(origin)
+        page.get_by_role("link", name="登录").click()
+        expect(page.locator("#username")).to_have_text("李文清")
+        page.locator("#add").click()
+        page.locator("#query").fill("林楠")
+        page.locator("#results button").filter(has_text="lin.nan@").click()
+        expect(page.locator("#action")).to_have_value("add-owner")
+        expect(page.locator("#confirm")).to_have_text("确认补充资料")
+        page.locator("#confirm").click()
+        expect(page.locator("#editor")).not_to_be_visible()
+        expect(page.locator("#table")).to_contain_text("lin.nan@")
+        with pub.roster.transaction() as db:
+            assert db.execute("SELECT key FROM people WHERE key=?", (key,)).fetchone()
+        page.locator("tbody tr").filter(has_text="lin.nan@").get_by_role("button").click()
+        page.locator("#action").select_option("remove-owner")
+        page.locator("#confirm").click()
+        expect(page.locator("#error")).to_contain_text("至少保留一位")
         browser.close()

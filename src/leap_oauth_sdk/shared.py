@@ -165,7 +165,7 @@ def _role_members(
 
 
 def verify_roles(data: bytes, public_key: bytes, *, app: str, now: int) -> RolePolicy:
-    """A separately signed roster, scoped to a provider with independent app overlays."""
+    """Verify the v1 roster, including its legacy application fields."""
     doc = decode_document(data, public_key, typ="leap-roles-v1")
     if doc.keys() != {
         "revision",
@@ -239,12 +239,9 @@ def resolve_roles(
     key = role_key(user)
     central_owner = platform_owner is True or (policy is not None and key in policy.owners)
     central_developer = policy is not None and key in policy.developers
-    owner = (
-        central_owner or local_owner is True or (policy is not None and key in policy.app_owners)
-    )
-    developer = local_developer is True or (policy is not None and key in policy.app_developers)
-    if central_developer and exclude_developer is False and policy and key not in policy.exclusions:
-        developer = True
+    # The legacy apps table is validated for wire compatibility only.
+    owner = central_owner or local_owner is True
+    developer = local_developer is True or (central_developer and exclude_developer is False)
     return Roles(central_owner, central_developer, owner, developer)
 
 

@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from .identity import CurrentEmployee, Identity
 from .mirror import Mirror
 from .publisher import Publisher
-from .roster import Change, Conflict, Roster, member_lists
+from .roster import Change, Conflict, Roster
 
 STATIC = Path(__file__).with_name("static")
 log = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class Access:
     origin: str
-    applications: dict[str, str]
+    applications: dict[str, str] = field(default_factory=dict)
     operators: frozenset[str] = frozenset()
     managers: dict[str, frozenset[str]] = field(default_factory=dict)
 
@@ -45,8 +45,7 @@ class Access:
         ):
             raise ConfigurationError("Expected a fixed HTTPS origin without a path")
         if (
-            not self.applications
-            or "central" in self.applications
+            "central" in self.applications
             or not self.managers.keys() <= self.applications.keys()
             or any(
                 not re.fullmatch(r"[a-z][a-z0-9._-]{0,79}", app)
@@ -60,15 +59,10 @@ class Access:
             if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in members):
                 raise ConfigurationError("Expected exact operator role keys")
 
-    def scopes(self, actor: CurrentEmployee) -> list[str]:
+    def require_operator(self, actor: CurrentEmployee) -> None:
         actor.require_current()
-        key = role_key(actor.user)
-        if actor.platform_owner or key in self.operators:
-            return ["central", *self.applications]
-        scopes = [app for app, managers in self.managers.items() if key in managers]
-        if not scopes:
+        if not actor.platform_owner and role_key(actor.user) not in self.operators:
             raise HTTPException(403, "你的账号没有名单管理权限。")
-        return scopes
 
 
 def profile(user: User, departments: tuple[str, ...] = ()) -> dict:
@@ -107,9 +101,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        snapshot = store.snapshot()
-        if not snapshot["rules"]["apps"].keys() <= access.applications.keys():
-            raise ConfigurationError("Missing application in operator configuration")
+        store.snapshot()
+        await asyncio.to_thread(publisher._retire_overlays)
         task = asyncio.create_task(worker())
         try:
             yield
@@ -161,25 +154,20 @@ def create_app(
         ):
             raise HTTPException(403, "请求来源无效。")
         actor = await identity.current(request)
-        return actor, access.scopes(actor)
+        access.require_operator(actor)
+        return actor
 
     @app.get("/api/roster")
     async def roster(request: Request):
-        actor, scopes = await operator(request)
+        actor = await operator(request)
         data = await asyncio.to_thread(store.snapshot)
-        if "central" not in scopes:
-            rules = data["rules"]
-            rules["apps"] = {k: v for k, v in rules["apps"].items() if k in scopes}
-            keys = set().union(*member_lists(rules))
-            data["people"] = {k: v for k, v in data["people"].items() if k in keys}
-            data["events"] = [e for e in data["events"] if e["scope"] in scopes]
         actor.require_current()
         return dict(
             **data,
             me=profile(actor.user),
             platform_owner=actor.platform_owner,
-            central="central" in scopes,
-            applications={n: access.applications[n] for n in scopes if n != "central"},
+            central=True,
+            applications=access.applications,  # Labels for historical events only.
             publication="retry"
             if publisher.error
             else ("published" if publisher.exported == data["revision"] else "pending"),
@@ -187,7 +175,7 @@ def create_app(
 
     @app.post("/api/people")
     async def search(request: Request, body: Search):
-        actor, _ = await operator(request)
+        actor = await operator(request)
         if len(body.query.strip()) < 2:
             raise HTTPException(422, "请至少输入两个字符。")
         people = await identity.search(request, body.query.strip())
@@ -200,8 +188,8 @@ def create_app(
 
     @app.post("/api/changes")
     async def update(request: Request, change: Change):
-        actor, scopes = await operator(request)
-        if change.scope not in scopes:
+        actor = await operator(request)
+        if change.scope != "central":
             raise HTTPException(403, "你没有此范围的管理权限。")
         if change.operator != role_key(actor.user):
             raise HTTPException(409, "当前登录账号已变化，请重新核对。")
@@ -221,8 +209,7 @@ def create_app(
             stored_key = selected.stored_site_key
 
         def recheck():
-            if change.scope not in access.scopes(actor):
-                raise HTTPException(403, "管理权限已变化。")
+            access.require_operator(actor)
 
         try:
             revision = await asyncio.to_thread(
@@ -251,7 +238,7 @@ def production() -> FastAPI:
     settings = json.loads(Path(os.environ["ROLE_ACCESS_FILE"]).read_bytes())
     access = Access(
         os.environ["ROLE_ORIGIN"],
-        settings["applications"],
+        settings.get("applications", {}),
         frozenset(settings.get("operators", [])),
         {k: frozenset(v) for k, v in settings.get("managers", {}).items()},
     )

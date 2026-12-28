@@ -54,6 +54,39 @@ def runtime(trust):
     return value
 
 
+def test_membership_is_current_and_business_grants_stay_local(setup):
+    trust, user, key, write, _, _ = setup
+    adopting = runtime(replace(trust, central_owners=True))
+    login_only = AppRuntime("beta")
+    login_only.use_shared(trust, short_lived=True)
+    other = User(user.authority, "other")
+    apps = {
+        name: {
+            "owners": [role_key(other)],
+            "developers": [role_key(other)],
+            "exclude_developers": [key],
+        }
+        for name in ("alpha", "beta")
+    }
+    write(3, apps=apps)
+    for rt in (adopting, login_only):
+        assert rt.is_central_owner(user) and rt.is_central_developer(user)
+        assert not rt.is_central_owner(other) and not rt.is_central_developer(other)
+        assert rt.roles(other) == Roles(False, False, False, False)
+        assert rt.roles(user, exclude_developer=True) == Roles(True, True, True, False)
+        assert rt.roles(user, local_developer=True, exclude_developer=True).developer
+    assert login_only.roles(other, local_owner=True).owner
+    assert not login_only.is_central_owner(other)
+
+    with adopting.pin():
+        write(4, owners=[], developers=[], apps=apps)
+        adopting.refresh()
+        assert not adopting.is_central_owner(user, platform_owner=True)
+        assert not adopting.is_central_developer(user)
+        assert adopting.roles(user, local_owner=True) == Roles(False, False, True, False)
+        assert not adopting.roles(other).owner
+
+
 def test_long_lived_restart_rollbacks_and_scheduled_activation(setup, tmp_path):
     trust, user, key, write, clock, _ = setup
     rt = runtime(trust)
@@ -153,11 +186,11 @@ def test_v1_valid_then_expires_even_with_v2_cache(setup, tmp_path):
     assert not runtime(trust).roles(user).owner
 
 
-def test_v2_business_overlay_exclusion_and_local_roles(setup):
+def test_v2_exclusion_is_decided_by_the_business(setup):
     trust, user, key, write, _, _ = setup
     write(2, apps={"alpha": {"owners": [], "developers": [], "exclude_developers": [key]}})
     rt = runtime(trust)
-    assert rt.roles(user) == Roles(True, True, True, False)
+    assert rt.roles(user) == Roles(True, True, True, True)
     assert rt.roles(user, local_developer=True).developer
     assert not rt.roles(user, exclude_developer=True).developer
 

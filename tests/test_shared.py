@@ -142,7 +142,7 @@ def test_rollbacks_wrong_key_future_revision_and_expiration(site, monkeypatch):
     assert rt.roles(user, local_owner=True).owner
 
 
-def test_business_roles_are_separate_from_platform_proof_and_resource_ownership(site, monkeypatch):
+def test_legacy_app_entries_cannot_grant_or_exclude_central_or_local_roles(site, monkeypatch):
     trust, write, now, _ = site
     person = User("tenant/one", "E1")
     key = role_key(person)
@@ -154,13 +154,21 @@ def test_business_roles_are_separate_from_platform_proof_and_resource_ownership(
         owners=[key],
         developers=[key],
         apps={
-            "alpha": {"owners": [role_key(scoped)], "developers": [], "exclude_developers": [key]}
+            "alpha": {
+                "owners": [role_key(scoped)],
+                "developers": [role_key(scoped)],
+                "exclude_developers": [key],
+            }
         },
     )
     a, b = client(trust), client(trust, "beta")
-    assert a.roles(person) == Roles(True, True, True, False)
+    assert a.roles(person) == Roles(True, True, True, True)
     assert b.roles(person) == Roles(True, True, True, True)
-    assert a.roles(scoped) == Roles(False, False, True, False)
+    assert a.roles(scoped) == Roles(False, False, False, False)
+    local = a.roles(scoped, local_owner=True, local_developer=True)
+    assert local == Roles(False, False, True, True)
+    assert a.is_central_owner(person) and a.is_central_developer(person)
+    assert not a.is_central_owner(scoped) and not a.is_central_developer(scoped)
     assert b.roles(scoped) == Roles(False, False, False, False)
     assert b.roles(person, exclude_developer=True) == Roles(True, True, True, False)
     assert a.roles(person, local_developer=True).developer
@@ -170,7 +178,7 @@ def test_business_roles_are_separate_from_platform_proof_and_resource_ownership(
     assert not a.roles(scoped, platform_owner="false").central_owner
     write("provider", 3)
     a.refresh()
-    assert client(trust).roles(person) == Roles(True, True, True, False)
+    assert client(trust).roles(person) == Roles(True, True, True, True)
     assert a.roles(scoped, platform_owner=True, exclude_developer=True).central_owner
     # The source can advance without changing a roster. A later roster update
     # still respects business-managed opt-outs and grants on the same credential.

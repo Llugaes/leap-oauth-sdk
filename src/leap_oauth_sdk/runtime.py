@@ -220,7 +220,7 @@ class AppRuntime:
         local_developer: bool = False,
         exclude_developer: bool = False,
     ) -> Roles:
-        """Resolve a verified employee's business roles. Recheck at privileged writes."""
+        """Compatibility helper for apps that explicitly merge central and local grants."""
         self.snapshot()
         return resolve_roles(
             user,
@@ -234,8 +234,17 @@ class AppRuntime:
         )
 
     def is_central_owner(self, user: User, *, platform_owner: bool = False) -> bool:
-        """Resolve central membership for an already authenticated employee."""
-        return self.roles(user, platform_owner=platform_owner).central_owner
+        """Check central Owner membership for an already authenticated employee."""
+        listed = self.is_central_owner_key(role_key(user))
+        if self._shared and self._shared.trust.central_owners:
+            return listed
+        return listed or platform_owner is True
+
+    def is_central_developer(self, user: User) -> bool:
+        """Check central Dev membership without applying any business permissions."""
+        self.snapshot()
+        policy = self._shared.policy() if self._shared else None
+        return policy is not None and role_key(user) in policy.developers
 
     def refresh_roles_for_write(self) -> None:
         """Require a fresh active central roster before a privileged membership write."""
