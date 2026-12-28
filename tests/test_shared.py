@@ -162,15 +162,15 @@ def test_legacy_app_entries_cannot_grant_or_exclude_central_or_local_roles(site,
         },
     )
     a, b = client(trust), client(trust, "beta")
-    assert a.roles(person) == Roles(True, True, True, True)
-    assert b.roles(person) == Roles(True, True, True, True)
+    assert a.roles(person) == Roles(True, False, True, False)
+    assert b.roles(person) == Roles(True, False, True, False)
     assert a.roles(scoped) == Roles(False, False, False, False)
     local = a.roles(scoped, local_owner=True, local_developer=True)
     assert local == Roles(False, False, True, True)
-    assert a.is_central_owner(person) and a.is_central_developer(person)
+    assert a.is_central_owner(person) and not a.is_central_developer(person)
     assert not a.is_central_owner(scoped) and not a.is_central_developer(scoped)
     assert b.roles(scoped) == Roles(False, False, False, False)
-    assert b.roles(person, exclude_developer=True) == Roles(True, True, True, False)
+    assert b.roles(person, exclude_developer=True) == Roles(True, False, True, False)
     assert a.roles(person, local_developer=True).developer
     assert a.roles(person, local_owner=False, exclude_developer=True).owner
     assert not a.roles(User("tenant/one", "e1")).owner
@@ -178,17 +178,18 @@ def test_legacy_app_entries_cannot_grant_or_exclude_central_or_local_roles(site,
     assert not a.roles(scoped, platform_owner="false").central_owner
     write("provider", 3)
     a.refresh()
-    assert client(trust).roles(person) == Roles(True, True, True, True)
+    assert client(trust).roles(person) == Roles(True, False, True, False)
     assert a.roles(scoped, platform_owner=True, exclude_developer=True).central_owner
-    # The source can advance without changing a roster. A later roster update
-    # still respects business-managed opt-outs and grants on the same credential.
+    # A legacy writer can still send Dev entries after the first successful load.
     with b.pin():
         write("roles", 4, developers=[key, role_key(scoped)])
         b.refresh()
-        assert b.roles(person, exclude_developer=True) == Roles(False, True, False, False)
-        assert b.roles(scoped).developer
+        assert b.roles(person, exclude_developer=True) == Roles(False, False, False, False)
+        assert not b.roles(scoped).developer
+        assert not b.is_central_developer(scoped)
+        assert b.roles(scoped, local_developer=True, exclude_developer=True).developer
         assert not b.roles(person).owner
-    assert not client(trust, "beta").roles(person, exclude_developer=True).developer
+    assert not client(trust, "beta").roles(person).developer
     # Existing business membership stays effective when the signed additions expire.
     monkeypatch.setattr(time, "time", lambda: now + 121)
     assert a.roles(person, local_developer=True) == Roles(False, False, False, True)
@@ -254,10 +255,12 @@ def test_scheduled_update_rechecks_roles_with_no_manual_refresh(site):
     try:
         wait_for_revision(2)
         write("provider", 3)
-        write("roles", 3, developers=[role_key(user)])
+        write("roles", 3, owners=[role_key(user)], developers=[role_key(user)])
         wait_for_revision(3)
-        assert rt.roles(user).developer
-        assert not rt.roles(user, exclude_developer=True).developer
+        assert rt.is_central_owner(user)
+        assert not rt.is_central_developer(user)
+        assert not rt.roles(user).developer
+        assert rt.roles(user, local_developer=True).developer
     finally:
         rt.configure(None)
 

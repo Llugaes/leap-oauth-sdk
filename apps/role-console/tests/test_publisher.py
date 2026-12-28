@@ -3,6 +3,7 @@
 import time
 
 import pytest
+from conftest import historical_document, owner_rules
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from leap_oauth_sdk import ConfigurationError
 from leap_oauth_sdk.shared import verify_roles, verify_roles_v2
@@ -66,9 +67,11 @@ def check(store, raw, legacy=True):
     return verify(raw, store.public_key, app="alpha", now=int(time.time()))
 
 
-def test_bootstrap_existing_revision_preserves_signed_bytes_and_overlays(store, tmp_path):
-    seed = store.sign(RULES, 41, int(time.time()) - 10, legacy=True)
+def test_bootstrap_preserves_owner_keys_and_existing_signed_predecessor(store, tmp_path):
+    seed = historical_document(store, RULES, 41, int(time.time()) - 10, legacy=True)
     store.initialize(seed)
+    with store.transaction() as db:
+        assert db.execute("SELECT active FROM delivery").fetchone()[0] == seed
     with pytest.raises(FileExistsError):
         store.initialize()
     replica = Replica(seed)
@@ -76,14 +79,14 @@ def test_bootstrap_existing_revision_preserves_signed_bytes_and_overlays(store, 
     assert pub.sync() and pub.exported == 42
     assert replica.attempts and replica.installed == (pub.directory / "roles.jws").read_bytes()
     assert check(store, replica.installed).revision == 42
-    assert rules_from_verified(replica.installed) == RULES | {"apps": {}}
+    assert rules_from_verified(replica.installed) == owner_rules(RULES["owners"])
     canonical = (pub.directory / "roles-v2.jws").read_bytes()
     assert check(store, canonical, False).revision == 42
-    assert rules_from_verified(canonical) == RULES | {"apps": {}}
+    assert rules_from_verified(canonical) == owner_rules(RULES["owners"])
     with store.transaction() as db:
         assert rules_from_verified(
             db.execute("SELECT document FROM policies WHERE revision=41").fetchone()[0]
-        ) == RULES | {"apps": {}}
+        ) == owner_rules(RULES["owners"])
     assert pub.sync() and pub.exported == 42
 
 
@@ -98,15 +101,18 @@ def test_invalid_bootstrap_never_creates_a_volume(store, tmp_path, offset):
 
 def test_existing_overlays_and_audit_remain_historical_after_central_update(store):
     store.initialize()
-    old = store.sign(RULES, 1, int(time.time()), legacy=False)
+    old = historical_document(store, RULES, 1, int(time.time()), legacy=False)
     event = '{"action":"exclude-dev","scope":"alpha"}'
     with store.transaction(write=True) as db:
         db.execute("UPDATE policies SET document=?, event=? WHERE revision=1", (old, event))
-    assert update(store, "add-dev", key="e" * 64) == 2
+    assert update(store, "add-owner", key="e" * 64) == 2
     with store.transaction() as db:
         original = db.execute("SELECT document, event FROM policies WHERE revision=1").fetchone()
         assert original["document"] == old and original["event"] == event
-        assert rules_from_verified(store.latest(db)["document"])["apps"] == {}
+        assert rules_from_verified(store.latest(db)["document"]) == owner_rules(
+            [*RULES["owners"], "e" * 64]
+        )
+    assert store.snapshot()["events"][-1] == {"action": "exclude-dev", "scope": "alpha"}
 
 
 def test_revoked_actor_rolls_back_role_profile_and_audit(store):
@@ -148,18 +154,19 @@ def test_recovery_never_exports_superseded_grant(
     store, tmp_path, monkeypatch, reached_mirror, expire
 ):
     store.initialize()
+    update(store, key=BOB)
     replica = Replica()
     pub = Publisher(store, tmp_path / "feed", replica)
     assert pub.sync()
     previous = replica.installed
-    update(store, "add-dev")
+    update(store, "add-owner")
     replica.offline = not reached_mirror
     replica.lost_ack = reached_mirror
     assert not pub.sync()
     staged = replica.attempts[-1]
-    assert check(store, staged).developers == {ALICE}
+    assert check(store, staged).owners == {ALICE, BOB}
     assert (pub.directory / "roles.jws").read_bytes() == previous
-    update(store, "remove-dev")
+    update(store, "remove-owner")
     if expire:
         now = int(time.time()) + 9 * DAY
         monkeypatch.setattr(time, "time", lambda: now)
@@ -173,10 +180,11 @@ def test_recovery_never_exports_superseded_grant(
     monkeypatch.setattr(publication, "replace_file", record)
     replica.lost_ack = replica.offline = False
     restart = Publisher(store, pub.directory, replica)
-    assert restart.sync() and restart.exported == 3
+    assert restart.sync() and restart.exported == 4
     assert staged not in exports
     assert len(exports) == 2
     assert all(not rules_from_verified(raw)["developers"] for raw in exports)
+    assert all(rules_from_verified(raw)["owners"] == [BOB] for raw in exports)
     assert replica.installed == (pub.directory / "roles.jws").read_bytes()
     assert check(store, replica.installed).revision == (4 if reached_mirror else 3)
     assert replica.attempts.count(staged) == 1
@@ -184,7 +192,7 @@ def test_recovery_never_exports_superseded_grant(
 
 def test_legacy_auto_renewal_across_outage_and_retirement(store, tmp_path, monkeypatch):
     store.initialize()
-    update(store, "add-dev")
+    update(store, "add-owner")
     replica = Replica()
     pub = Publisher(store, tmp_path / "feed", replica)
     assert pub.sync()
@@ -204,7 +212,7 @@ def test_legacy_auto_renewal_across_outage_and_retirement(store, tmp_path, monke
     assert pub.sync()
     with pytest.raises(ConfigurationError):
         check(store, original)
-    assert check(store, replica.installed).developers == {ALICE}
+    assert rules_from_verified(replica.installed) == owner_rules([ALICE])
     assert check(store, replica.installed).revision == 3
     assert check(store, canonical, False).revision == 2
     assert durable.read_bytes() == canonical
@@ -213,9 +221,11 @@ def test_legacy_auto_renewal_across_outage_and_retirement(store, tmp_path, monke
     assert final.sync()
     assert (final.directory / "roles-v2.jws").read_bytes() == canonical
     assert not (final.directory / "roles.jws").exists()
-    assert update(store, "remove-dev") == 3
+    assert update(store, "add-owner", key=BOB) == 3
     assert final.sync() and final.exported == 3
-    assert not check(store, (final.directory / "roles-v2.jws").read_bytes(), False).developers
+    assert rules_from_verified((final.directory / "roles-v2.jws").read_bytes()) == owner_rules(
+        [ALICE, BOB]
+    )
 
 
 def test_recover_failed_local_replace_without_new_signature(store, tmp_path, monkeypatch):
@@ -249,7 +259,7 @@ def test_stored_site_keys_cannot_be_edited_or_rebound_independently(store):
     with pytest.raises(Conflict):
         update(store, "remove-owner", key=BOB)
     with pytest.raises(Conflict):
-        update(store, "add-dev", paired="c" * 64)
+        update(store, "add-owner", paired="c" * 64)
     with pytest.raises(Conflict):
         update(store, "remove-owner")
     with store.transaction() as db:
@@ -275,13 +285,19 @@ def test_imported_keys_require_verified_distinct_remaining_owner(store):
         update(store, "remove-owner", key="c" * 64)
 
 
-@pytest.mark.parametrize("mirror_state", ["pending", "previous", "unknown", "none"])
-def test_migration_never_replays_overlay_pending(store, tmp_path, mirror_state):
+@pytest.mark.parametrize(
+    "mirror_state", ["pending", "previous", "stale-local", "unknown", "none", "local-pending"]
+)
+@pytest.mark.parametrize("overlays", [False, True])
+def test_migration_never_replays_retired_role_pending(
+    store, tmp_path, mirror_state, overlays, monkeypatch
+):
     store.initialize()
     now = int(time.time())
-    current = store.sign(RULES, 7, now, legacy=False)
-    active = store.sign(RULES, 8, now, legacy=True)
-    pending = store.sign(RULES, 9, now, legacy=True)
+    rules = RULES if overlays else RULES | {"apps": {}}
+    current = historical_document(store, rules, 7, now, legacy=False)
+    active = historical_document(store, rules, 8, now, legacy=True)
+    pending = historical_document(store, rules, 9, now, legacy=True)
     with store.transaction(write=True) as db:
         db.execute(
             "UPDATE policies SET revision=7, document=?, event=? WHERE revision=1",
@@ -292,43 +308,63 @@ def test_migration_never_replays_overlay_pending(store, tmp_path, mirror_state):
         )
     replica = (
         None
-        if mirror_state == "none"
+        if mirror_state in {"none", "local-pending"}
         else Replica(
             {
                 "pending": pending,
                 "previous": active,
+                "stale-local": active,
                 "unknown": store.sign(RULES, 10, now, legacy=True),
             }[mirror_state]
         )
     )
     pub = Publisher(store, tmp_path / "feed", replica)
+    pub.directory.mkdir()
+    (pub.directory / "roles-v2.jws").write_bytes(current)
+    local = {
+        "stale-local": historical_document(store, rules, 7, now, legacy=True),
+        "local-pending": pending,
+    }.get(mirror_state, active)
+    (pub.directory / "roles.jws").write_bytes(local)
+    exports = []
+    replace = publication.replace_file
+
+    def record(path, raw):
+        assert rules_from_verified(raw) == owner_rules(RULES["owners"])
+        exports.append(path.name)
+        replace(path, raw)
+
+    monkeypatch.setattr(publication, "replace_file", record)
     result = pub.sync()
-    if mirror_state in {"previous", "unknown"}:
+    if mirror_state == "unknown":
         assert not result
         with store.transaction() as db:
             assert store.latest(db)["revision"] == 7
             assert db.execute("SELECT pending FROM delivery").fetchone()[0] == pending
         assert not replica.attempts
+        assert not exports
         return
     assert result and pub.exported == 8
-    assert rules_from_verified((pub.directory / "roles-v2.jws").read_bytes())["apps"] == {}
+    assert exports == ["roles-v2.jws", "roles.jws"]
     legacy = (pub.directory / "roles.jws").read_bytes()
-    assert check(store, legacy).revision == 10 and rules_from_verified(legacy)["apps"] == {}
+    assert check(store, legacy).revision == (
+        10 if mirror_state in {"pending", "local-pending"} else 9
+    )
+    assert rules_from_verified(legacy) == owner_rules(RULES["owners"])
     if replica:
         assert replica.attempts == [legacy] and replica.installed == legacy
     with store.transaction() as db:
-        assert (
-            db.execute("SELECT document, event FROM policies WHERE revision=7").fetchone()[0]
-            == current
-        )
+        original = db.execute("SELECT document, event FROM policies WHERE revision=7").fetchone()
+        assert original["document"] == current and original["event"] == '{"action":"old"}'
     assert pub.sync() and pub.exported == 8
+    assert exports == ["roles-v2.jws", "roles.jws"]
 
 
 def test_migration_keeps_independent_feed_counters_after_lost_ack(store, tmp_path):
     store.initialize()
     now = int(time.time())
-    current = store.sign(RULES, 21, now, legacy=False)
-    active = store.sign(RULES, 8, now, legacy=True)
+    current = historical_document(store, RULES, 21, now, legacy=False)
+    active = historical_document(store, RULES, 8, now, legacy=True)
     with store.transaction(write=True) as db:
         db.execute("UPDATE policies SET revision=21, document=?", (current,))
         db.execute("UPDATE delivery SET active=?, included=17", (active,))
@@ -338,7 +374,7 @@ def test_migration_keeps_independent_feed_counters_after_lost_ack(store, tmp_pat
     assert not pub.sync()
     issued = replica.installed
     assert check(store, issued).revision == 9
-    assert rules_from_verified(issued)["apps"] == {}
+    assert rules_from_verified(issued) == owner_rules(RULES["owners"])
     replica.lost_ack = False
     assert pub.sync() and pub.exported == 22
     assert replica.attempts == [issued, issued]
@@ -349,7 +385,7 @@ def test_migration_keeps_independent_feed_counters_after_lost_ack(store, tmp_pat
 def test_migration_rejects_unknown_local_file_and_invalid_active(store, tmp_path):
     store.initialize()
     now = int(time.time())
-    old = store.sign(RULES, 2, now, legacy=False)
+    old = historical_document(store, RULES, 2, now, legacy=False)
     with store.transaction(write=True) as db:
         db.execute("UPDATE policies SET revision=2, document=? WHERE revision=1", (old,))
     feed = tmp_path / "feed"
@@ -365,7 +401,7 @@ def test_migration_rejects_unknown_local_file_and_invalid_active(store, tmp_path
 
 
 def test_migration_lost_ack_retries_clean_bytes_without_version_churn(store, tmp_path):
-    seed = store.sign(RULES, 4, int(time.time()), legacy=True)
+    seed = historical_document(store, RULES, 4, int(time.time()), legacy=True)
     store.initialize(seed)
     replica = Replica(seed)
     replica.lost_ack = True
@@ -373,7 +409,7 @@ def test_migration_lost_ack_retries_clean_bytes_without_version_churn(store, tmp
     assert not pub.sync()
     pending = replica.installed
     assert check(store, pending).revision == 5
-    assert rules_from_verified(pending)["apps"] == {}
+    assert rules_from_verified(pending) == owner_rules(RULES["owners"])
     assert store.snapshot()["revision"] == 5
     replica.lost_ack = False
     assert Publisher(store, pub.directory, replica).sync()
@@ -383,7 +419,7 @@ def test_migration_lost_ack_retries_clean_bytes_without_version_churn(store, tmp
 
 
 def test_migration_rejects_missing_replica_when_active_exists(store, tmp_path):
-    seed = store.sign(RULES, 4, int(time.time()), legacy=True)
+    seed = historical_document(store, RULES, 4, int(time.time()), legacy=True)
     store.initialize(seed)
     replica = Replica()
     pub = Publisher(store, tmp_path / "feed", replica)
@@ -405,7 +441,7 @@ def test_clean_restart_preserves_both_signed_versions(store, tmp_path):
 
 
 def test_retired_legacy_active_does_not_repeatedly_bump_clean_v2(store, tmp_path):
-    seed = store.sign(RULES, 9, int(time.time()), legacy=True)
+    seed = historical_document(store, RULES, 9, int(time.time()), legacy=True)
     store.initialize(seed)
     pub = Publisher(store, tmp_path / "v2-only", legacy=False)
     assert pub.sync() and pub.exported == 9
@@ -415,7 +451,7 @@ def test_retired_legacy_active_does_not_repeatedly_bump_clean_v2(store, tmp_path
 
 def test_clean_pending_never_reexports_dirty_active(store, tmp_path, monkeypatch):
     now = int(time.time())
-    seed = store.sign(RULES, 4, now, legacy=True)
+    seed = historical_document(store, RULES, 4, now, legacy=True)
     store.initialize(seed)
     clean = store.sign(RULES | {"apps": {}}, 5, now, legacy=True)
     with store.transaction(write=True) as db:

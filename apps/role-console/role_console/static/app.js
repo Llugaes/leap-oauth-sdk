@@ -3,15 +3,15 @@
 const $ = selector => document.querySelector(selector);
 const state = {
   data: null, tab: "central", selection: null, busy: false,
-  request: 0, search: 0, timer: 0, notice: 0, editing: false, draft: null
+  request: 0, search: 0, timer: 0, notice: 0, editing: false, draft: null, action: null
 };
-const actions = {
-  "add-owner": "添加 Owner", "add-dev": "添加 Dev",
-  "remove-owner": "移除 Owner", "remove-dev": "移除 Dev",
+const actions = { "add-owner": "添加 Owner", "remove-owner": "移除 Owner" };
+const historicalActions = {
+  ...actions, "add-dev": "添加 Dev", "remove-dev": "移除 Dev",
   "exclude-dev": "排除 Dev", "inherit-dev": "恢复继承"
 };
 const tabs = {
-  central: ["中央名单", "各业务自行决定中央 Owner 和 Dev 的权限。"],
+  central: ["中央 Owner 名单", "各业务自行决定如何使用中央 Owner 名单。"],
   log: ["变更记录", "最近 100 次名单变更，时间按当前设备时区显示。"]
 };
 
@@ -105,30 +105,6 @@ async function reload() {
   }
 }
 
-function membership(key) {
-  const data = state.data;
-  const rules = data.rules;
-  return {
-    owner: rules.owners.includes(key), dev: rules.developers.includes(key)
-  };
-}
-function roles(m) {
-  const items = [];
-  if (m.owner) items.push(["Owner", "中央"]);
-  if (m.dev) items.push(["Dev", "中央"]);
-  return items;
-}
-function options(m, editing) {
-  const choices = [];
-  if (!editing) {
-    if (!m.owner || !state.data.people[state.selection?.key]?.account) choices.push("add-owner");
-    if (!m.dev) choices.push("add-dev");
-  } else {
-    if (m.owner) choices.push("remove-owner");
-    if (m.dev) choices.push("remove-dev");
-  }
-  return choices;
-}
 function table(headers, style) {
   const t = el("table", undefined, style);
   const head = t.createTHead().insertRow();
@@ -138,34 +114,22 @@ function table(headers, style) {
 }
 function renderMembers(query) {
   const data = state.data;
-  const keys = new Set([...data.rules.owners, ...data.rules.developers]);
+  const keys = data.rules.owners;
   const body = table(["成员", "角色与来源", "账号", "操作"], "members");
   for (const key of keys) {
     const person = key === data.me.key ? data.me : data.people[key];
-    const m = membership(key);
-    const items = roles(m);
     if (!matches(person, query)) continue;
-    const filter = $("#role").value;
-    if (filter !== "all" && !items.some(([role]) => role.toLowerCase().includes(filter))) continue;
     const row = body.insertRow();
     row.insertCell().append(member(person));
-    const tags = el("div", undefined, "tags");
-    for (const [role, source] of items) {
-      const style = role === "Owner" ? "owner" : role === "Dev" ? "dev" : "excluded";
-      tags.append(el("span", source + " " + role, "tag " + style));
-    }
-    row.insertCell().append(tags);
+    row.insertCell().append(el("span", "中央 Owner", "tag"));
     row.insertCell().append(el("small", person.account || key));
-    const cell = row.insertCell();
-    if (options(m, true).length) {
-      const button = el("button", "管理", "link");
-      button.setAttribute("aria-label", "管理 " + label(person));
-      button.onclick = () => openEditor(person);
-      cell.append(button);
-    } else cell.append(el("small", "中央维护"));
+    const button = el("button", "移除", "link");
+    button.setAttribute("aria-label", "移除 " + label(person));
+    button.onclick = () => openEditor(person);
+    row.insertCell().append(button);
   }
-  if (!body.rows.length) $("#table").replaceChildren(el("p", keys.size ? "没有符合筛选条件的成员" : "当前名单为空", "empty"));
-  $("#summary").textContent = "显示 " + body.rows.length + " / " + keys.size + " 位成员";
+  if (!body.rows.length) $("#table").replaceChildren(el("p", keys.length ? "没有符合筛选条件的成员" : "当前名单为空", "empty"));
+  $("#summary").textContent = "显示 " + body.rows.length + " / " + keys.length + " 位成员";
 }
 function matches(person, query) {
   return [person.name, person.email, person.account, person.key].some(value => value?.toLowerCase().includes(query));
@@ -177,7 +141,7 @@ function renderEvents(query) {
     const row = body.insertRow();
     row.insertCell().textContent = new Date(entry.at * 1000).toLocaleString("zh-CN", {hour12: false});
     row.insertCell().append(member(entry.person));
-    row.insertCell().textContent = actions[entry.action];
+    row.insertCell().textContent = historicalActions[entry.action] || entry.action;
     row.insertCell().textContent = entry.scope === "central" ? "中央名单" : (state.data.applications[entry.scope] || entry.scope);
     row.insertCell().textContent = label(entry.actor);
   }
@@ -193,8 +157,8 @@ function render() {
   }
   $("#title").textContent = tabs[tab][0];
   $("#hint").textContent = tabs[tab][1];
-  $("#add").hidden = $("#role").hidden = tab === "log";
-  $("#add").textContent = "添加成员";
+  $("#add").hidden = tab === "log";
+  $("#add").textContent = "添加 Owner";
   const query = $("#filter").value.toLowerCase().trim();
   if (tab === "log") renderEvents(query);
   else renderMembers(query);
@@ -207,18 +171,18 @@ function openEditor(person) {
     revision: state.data.revision, operator: state.data.me.key,
     scope: "central"
   };
-  $("#editorTitle").textContent = (person ? "管理成员" : $("#add").textContent) + " · " +
-    "中央名单";
+  $("#editorTitle").textContent = person ? "移除中央 Owner" : "添加中央 Owner";
   $("#query").value = "";
   message("#problem");
   if (person) selectPerson(person);
   else picker();
   $("#editor").showModal();
-  if (person) $("#action").focus();
+  if (person) $("#cancel").focus();
   else $("#query").focus();
 }
 function picker() {
   state.selection = null;
+  state.action = null;
   $("#choice").hidden = $("#again").hidden = true;
   $("#picker").hidden = false;
   $("#confirm").disabled = true;
@@ -235,28 +199,18 @@ function selectPerson(person) {
   $("#choice").hidden = false;
   $("#again").hidden = state.editing;
   $("#selected").replaceChildren(member(person, true));
-  const choices = options(membership(person.key), state.editing);
-  $("#action").replaceChildren(...choices.map(key => new Option(
-    key === "add-owner" && membership(person.key).owner ? "补充 Owner 资料" : actions[key], key
-  )));
-  updateImpact();
-  $("#action").focus();
-}
-function updateImpact() {
-  const action = $("#action").value;
-  const attaching = action === "add-owner" && membership(state.selection.key).owner;
-  const impact = {
-    "add-owner": "此人将获得中央 Owner 资格。名单管理权单独配置。",
-    "remove-owner": "移除中央 Owner 授权。业务独立授权继续生效。",
-    "add-dev": "将此成员加入中央 Dev 名单。",
-    "remove-dev": "移除中央 Dev。业务独立授权继续生效。"
-  };
-  if (attaching) impact["add-owner"] = "核对目录身份并关联现有中央 Owner 摘要。";
-  $("#actionLabel").textContent = state.editing ? "变更操作" : "授予角色";
-  $("#impact").textContent = impact[action] || "该成员已具备可添加的角色。";
+  const existing = state.data.rules.owners.includes(person.key);
+  const attaching = !state.editing && existing && !state.data.people[person.key]?.account;
+  const action = state.editing ? "remove-owner" : (!existing || attaching ? "add-owner" : null);
+  state.action = action;
+  $("#impact").textContent = state.editing
+    ? "移除此人的中央 Owner 授权。业务独立授权继续生效。"
+    : attaching ? "核对目录身份并关联现有中央 Owner 摘要。"
+      : existing ? "此人已经是中央 Owner。" : "此人将加入中央 Owner 名单。名单管理权单独配置。";
   $("#confirm").textContent = attaching ? "确认补充资料" : (action ? "确认" + actions[action] : "确认添加");
   $("#confirm").disabled = !action;
-  $("#confirm").classList.toggle("danger", /^(remove|exclude)/.test(action));
+  $("#confirm").classList.toggle("danger", state.editing);
+  if (!state.editing) $(action ? "#confirm" : "#again").focus();
 }
 let searchTimer;
 function search() {
@@ -290,18 +244,18 @@ function search() {
   }, 250);
 }
 async function commit() {
-  if (state.busy || !state.selection) return;
+  if (state.busy || !state.selection || !state.action) return;
   const selected = state.selection;
   const change = {
-    ...state.draft, key: selected.key, action: $("#action").value
+    ...state.draft, key: selected.key, action: state.action
   };
-  if (change.action.startsWith("add-")) {
+  if (change.action === "add-owner") {
     change.account = selected.account;
     change.fingerprint = selected.fingerprint;
   }
   state.busy = true;
   message("#problem");
-  const controls = document.querySelectorAll("dialog button, dialog select");
+  const controls = document.querySelectorAll("dialog button");
   for (const control of controls) control.disabled = true;
   try {
     const saved = await api("changes", change);
@@ -327,16 +281,14 @@ for (const button of document.querySelectorAll("nav button")) {
     message("#toast");
     state.tab = button.dataset.tab;
     $("#filter").value = "";
-    $("#role").value = "all";
     render();
   };
 }
 $("#refresh").onclick = $("#retry").onclick = reload;
-$("#filter").oninput = $("#role").onchange = render;
+$("#filter").oninput = render;
 $("#add").onclick = () => openEditor(null);
 $("#query").oninput = search;
 $("#again").onclick = picker;
-$("#action").onchange = updateImpact;
 $("#cancel").onclick = $("#close").onclick = () => $("#editor").close();
 $("#editor").oncancel = event => { if (state.busy) event.preventDefault(); };
 $("#editor").onclose = () => { ++state.search; clearTimeout(searchTimer); };

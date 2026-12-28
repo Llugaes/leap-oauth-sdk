@@ -14,7 +14,7 @@ from leap_oauth_sdk import ConfigurationError
 from leap_oauth_sdk.shared import verify_roles, verify_roles_v2
 from pydantic import BaseModel, ConfigDict, Field
 
-type Action = Literal["add-owner", "remove-owner", "add-dev", "remove-dev"]
+type Action = Literal["add-owner", "remove-owner"]
 
 
 class Change(BaseModel):
@@ -30,7 +30,7 @@ class Change(BaseModel):
 
     @property
     def grant(self) -> bool:
-        return self.action in {"add-owner", "add-dev"}
+        return self.action == "add-owner"
 
 
 class Conflict(Exception):
@@ -53,6 +53,14 @@ def rules_from_verified(raw: bytes) -> dict:
     return {name: payload[name] for name in ("owners", "developers", "apps")}
 
 
+def owner_rules(owners: list[str]) -> dict:
+    return {"owners": owners, "developers": [], "apps": {}}
+
+
+def has_retired_roles(rules: dict) -> bool:
+    return bool(rules["developers"] or rules["apps"])
+
+
 class Roster:
     def __init__(self, path: Path, key: Ed25519PrivateKey):
         self.path = path
@@ -72,7 +80,9 @@ class Roster:
             db.close()
 
     def sign(self, rules: dict, revision: int, now: int, *, legacy: bool) -> bytes:
-        claims = dict(rules, revision=revision, provider="sakamoto", effective_at=now)
+        claims = dict(
+            owner_rules(rules["owners"]), revision=revision, provider="sakamoto", effective_at=now
+        )
         if legacy:
             claims["expires_at"] = now + 7 * 86400
         typ = "leap-roles-v1" if legacy else "leap-roles-v2"
@@ -88,11 +98,10 @@ class Roster:
             if policy.effective_at > now:
                 raise ConfigurationError("Cannot activate a future role policy")
             rules = rules_from_verified(seed)
-            rules["apps"] = {}
             revision = policy.revision
         else:
             revision = 1
-            rules = {"owners": [], "developers": [], "apps": {}}
+            rules = owner_rules([])
         canonical = self.sign(rules, revision, now, legacy=False)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path.touch(mode=0o600, exist_ok=False)
@@ -138,7 +147,7 @@ class Roster:
             row = self.latest(db)
             if row["revision"] != change.revision:
                 raise Conflict("其他管理员已更新名单，请刷新后重试。")
-            rules = rules_from_verified(row["document"])
+            owners = set(rules_from_verified(row["document"])["owners"])
             stored = db.execute(
                 "SELECT * FROM people WHERE key=? OR stored_key=?", (change.key, change.key)
             ).fetchone()
@@ -159,7 +168,7 @@ class Roster:
             if change.action == "remove-owner":
                 if not stored:
                     raise Conflict("请先通过目录核实此 Owner 的身份。")
-                remaining = set(rules["owners"]) - {change.key, stored_key}
+                remaining = owners - {change.key, stored_key}
                 verified_remaining = False
                 for identity in db.execute("SELECT key, stored_key FROM people"):
                     if identity["key"] != change.key and remaining.intersection(identity):
@@ -167,13 +176,10 @@ class Roster:
                         break
                 if not verified_remaining:
                     raise Conflict("至少保留一位身份已核实的中央 Owner。")
-            field = "owners" if change.action.endswith("owner") else "developers"
             attaching = change.grant and not stored and person is not None
-            if (change.key in rules[field]) == change.grant and not attaching:
+            if (change.key in owners) == change.grant and not attaching:
                 raise Conflict("该成员已经处于此状态。")
-            rules[field] = edit(set(rules[field]), change, stored_key)
-            # Preserve previous signed documents and audit events, but stop issuing overlays.
-            rules["apps"] = {}
+            rules = owner_rules(edit(owners, change, stored_key))
             if person:
                 db.execute(
                     "INSERT INTO people VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE "
@@ -209,16 +215,13 @@ class Roster:
         with self.transaction() as db:
             current = self.latest(db)
             delivery = db.execute("SELECT * FROM delivery").fetchone()
-            rules = rules_from_verified(current["document"])
+            owners = rules_from_verified(current["document"])["owners"]
             paired = {
                 row[0]
                 for row in db.execute("SELECT stored_key FROM people WHERE stored_key IS NOT NULL")
             }
-            keys = set()
-            rules["apps"] = {}
-            for field in ("owners", "developers"):
-                rules[field] = [key for key in rules[field] if key not in paired]
-                keys.update(rules[field])
+            rules = owner_rules([key for key in owners if key not in paired])
+            keys = set(rules["owners"])
             people = {key: {"key": key} for key in keys}
             for row in db.execute("SELECT key, profile FROM people"):
                 if row["key"] in keys:

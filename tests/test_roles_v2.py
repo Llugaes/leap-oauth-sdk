@@ -70,10 +70,10 @@ def test_membership_is_current_and_business_grants_stay_local(setup):
     }
     write(3, apps=apps)
     for rt in (adopting, login_only):
-        assert rt.is_central_owner(user) and rt.is_central_developer(user)
+        assert rt.is_central_owner(user) and not rt.is_central_developer(user)
         assert not rt.is_central_owner(other) and not rt.is_central_developer(other)
         assert rt.roles(other) == Roles(False, False, False, False)
-        assert rt.roles(user, exclude_developer=True) == Roles(True, True, True, False)
+        assert rt.roles(user, exclude_developer=True) == Roles(True, False, True, False)
         assert rt.roles(user, local_developer=True, exclude_developer=True).developer
     assert login_only.roles(other, local_owner=True).owner
     assert not login_only.is_central_owner(other)
@@ -90,7 +90,7 @@ def test_membership_is_current_and_business_grants_stay_local(setup):
 def test_long_lived_restart_rollbacks_and_scheduled_activation(setup, tmp_path):
     trust, user, key, write, clock, _ = setup
     rt = runtime(trust)
-    assert rt.roles(user) == Roles(True, True, True, True)
+    assert rt.roles(user) == Roles(True, False, True, False)
     initial = (tmp_path / "roles-v2.jws").read_bytes()
     clock[0] += 15 * 365 * 86400
     rt.refresh()
@@ -186,13 +186,21 @@ def test_v1_valid_then_expires_even_with_v2_cache(setup, tmp_path):
     assert not runtime(trust).roles(user).owner
 
 
-def test_v2_exclusion_is_decided_by_the_business(setup):
+def test_legacy_dev_only_in_remote_and_offline_cache_never_grants_access(setup, tmp_path):
     trust, user, key, write, _, _ = setup
-    write(2, apps={"alpha": {"owners": [], "developers": [], "exclude_developers": [key]}})
+    write(
+        3, owners=[], apps={"alpha": {"owners": [], "developers": [], "exclude_developers": [key]}}
+    )
     rt = runtime(trust)
-    assert rt.roles(user) == Roles(True, True, True, True)
-    assert rt.roles(user, local_developer=True).developer
-    assert not rt.roles(user, exclude_developer=True).developer
+    assert rt.configuration_status()["roles_revision"] == 3
+    (tmp_path / "roles-v2.jws").unlink()
+    for client in (rt, runtime(trust)):
+        assert client.configuration_status()["roles_revision"] == 3
+        assert not client.is_central_developer(user)
+        assert client.roles(user) == Roles(False, False, False, False)
+        assert client.roles(user, local_developer=True, exclude_developer=True) == Roles(
+            False, False, False, True
+        )
 
 
 @pytest.mark.parametrize(

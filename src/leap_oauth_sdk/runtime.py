@@ -220,7 +220,7 @@ class AppRuntime:
         local_developer: bool = False,
         exclude_developer: bool = False,
     ) -> Roles:
-        """Compatibility helper for apps that explicitly merge central and local grants."""
+        """Include central Owners and local roles. Developer grants are local only."""
         self.snapshot()
         return resolve_roles(
             user,
@@ -241,10 +241,8 @@ class AppRuntime:
         return listed or platform_owner is True
 
     def is_central_developer(self, user: User) -> bool:
-        """Check central Dev membership without applying any business permissions."""
-        self.snapshot()
-        policy = self._shared.policy() if self._shared else None
-        return policy is not None and role_key(user) in policy.developers
+        """Compatibility for older callers. Developer access is now business-local."""
+        return False
 
     def refresh_roles_for_write(self) -> None:
         """Require a fresh active central roster before a privileged membership write."""

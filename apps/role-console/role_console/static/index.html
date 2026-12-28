@@ -36,11 +36,6 @@
       </div>
       <div class="toolbar">
         <label class="filter"><input id="filter" type="search" placeholder="筛选姓名、邮箱或账号" aria-label="筛选成员"></label>
-        <select id="role" aria-label="角色筛选">
-          <option value="all">全部角色</option>
-          <option value="owner">Owner</option>
-          <option value="dev">Dev</option>
-        </select>
         <div class="delivery">
           <span id="status" role="status"></span>
           <button id="refresh">刷新</button>
@@ -62,8 +57,6 @@
       </div>
       <div id="choice" hidden>
         <div id="selected"></div>
-        <label id="actionLabel" for="action">角色</label>
-        <select id="action"></select>
         <p id="impact"></p>
       </div>
       <p id="problem" role="alert" hidden></p>

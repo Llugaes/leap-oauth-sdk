@@ -37,6 +37,8 @@ class SharedTrust:
     cache_dir: Path | None = None
     roles_version: int = field(default=1, kw_only=True)
     roles_max_stale_seconds: int | None = field(default=None, kw_only=True)
+    # Prefer the current roster over legacy platform proofs. Business code decides
+    # whether to use Owner membership when authorizing a request.
     central_owners: bool = field(default=False, kw_only=True)
     single_tenant_authority: str | None = field(default=None, kw_only=True)
 
@@ -89,7 +91,7 @@ class SharedTrust:
 
 @dataclass(frozen=True, slots=True)
 class Roles:
-    """Business membership only. Never a credential or proof of platform privileges."""
+    """Merged business roles. The legacy central_developer field is always false."""
 
     central_owner: bool
     central_developer: bool
@@ -238,11 +240,10 @@ def resolve_roles(
 ) -> Roles:
     key = role_key(user)
     central_owner = platform_owner is True or (policy is not None and key in policy.owners)
-    central_developer = policy is not None and key in policy.developers
-    # The legacy apps table is validated for wire compatibility only.
+    # Old documents still require strict validation. Neither their Dev entries nor
+    # the legacy exclude_developer argument can change a local developer grant.
     owner = central_owner or local_owner is True
-    developer = local_developer is True or (central_developer and exclude_developer is False)
-    return Roles(central_owner, central_developer, owner, developer)
+    return Roles(central_owner, False, owner, local_developer is True)
 
 
 class _SelectionSource(PublicConfig):

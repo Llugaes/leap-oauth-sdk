@@ -33,6 +33,19 @@ SESSION = "__Host-role_console_session"
 PENDING = "__Host-role_console_pending"
 
 
+def owner_rules(owners):
+    return {"owners": owners, "developers": [], "apps": {}}
+
+
+def historical_document(roster, rules, revision, now, *, legacy):
+    """Create fixtures using the signing contract before the role retirement."""
+    claims = dict(rules, revision=revision, provider="sakamoto", effective_at=now)
+    if legacy:
+        claims["expires_at"] = now + 7 * 86400
+    typ = "leap-roles-v1" if legacy else "leap-roles-v2"
+    return jwt.encode(claims, roster.key, algorithm="EdDSA", headers={"typ": typ}).encode()
+
+
 def profile(user_id: str, *, status: str = "active") -> dict[str, Any]:
     return {
         "person_key": f"feishu:user_id:{user_id}",

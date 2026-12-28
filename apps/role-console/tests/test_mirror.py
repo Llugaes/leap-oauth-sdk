@@ -56,6 +56,29 @@ def test_read_accepts_expired_history_and_explicit_missing(make_mirror, key):
 
 
 @pytest.mark.parametrize(
+    "old_fields",
+    [
+        {"developers": ["d" * 64]},
+        {"apps": {"alpha": {"owners": ["a" * 64], "developers": [], "exclude_developers": []}}},
+    ],
+)
+def test_retired_role_bytes_are_readable_but_never_written(make_mirror, key, old_fields):
+    previous = document(key, 2, **old_fields)
+    candidate = document(key, 3, **old_fields)
+    calls = []
+
+    def handle(request):
+        calls.append(request.method)
+        return reply(previous)
+
+    mirror = make_mirror(handle)
+    assert mirror.read() == previous
+    with pytest.raises(MirrorError, match="^mirror_retired_roles$"):
+        mirror.publish(previous, candidate)
+    assert calls == ["GET"]
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "http://host.example.test/roles.jws",

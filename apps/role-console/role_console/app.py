@@ -102,7 +102,6 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         store.snapshot()
-        await asyncio.to_thread(publisher._retire_overlays)
         task = asyncio.create_task(worker())
         try:
             yield

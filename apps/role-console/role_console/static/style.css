@@ -10,7 +10,7 @@
 }
 body, p, h1, h2 { margin: 0 }
 [hidden] { display: none !important }
-button, a, select, input {
+button, a, input {
   appearance: none;
   background: white;
   color: inherit;
@@ -22,7 +22,7 @@ button, a, select, input {
   text-decoration: none;
   min-width: 0;
 }
-button, a, select { cursor: pointer; white-space: nowrap }
+button, a { cursor: pointer; white-space: nowrap }
 button { font-weight: 500 }
 button:enabled:hover { background: #f3f6f7 }
 button:disabled { opacity: .48; cursor: default }
@@ -32,17 +32,9 @@ button:disabled { opacity: .48; cursor: default }
 .danger { background: var(--red); border-color: var(--red) }
 .danger:enabled:hover { background: #962d2d }
 .link { color: var(--green); background: none; border: none; padding-inline: 6px }
-select {
-  background-image: linear-gradient(45deg, transparent 50%, #71828e 50%),
-                    linear-gradient(135deg, #71828e 50%, transparent 50%);
-  background-position: calc(100% - 18px) 16px, calc(100% - 13px) 16px;
-  background-size: 5px 5px;
-  background-repeat: no-repeat;
-  padding-right: 34px;
-}
 .shell { width: min(1120px, 92%); margin-inline: auto }
 header { background: white; border-bottom: 1px solid var(--line) }
-.top, nav, #account, .brand, .heading, .toolbar, .delivery, .modalTitle, footer, .person, .tags {
+.top, nav, #account, .brand, .heading, .toolbar, .delivery, .modalTitle, footer, .person {
   display: flex;
   align-items: center;
 }
@@ -97,10 +89,7 @@ tbody tr:hover { background: #fafcfc }
 .c1 { color: #505891; background: #ebecfd }
 .c2 { color: #8d5622; background: #fdf1de }
 .c3 { color: #345c98; background: #e1effc }
-.tags { gap: 5px; flex-wrap: wrap }
 .tag { border-radius: 5px; display: inline-block; font-size: 12px; font-weight: 575; padding: 2px 8px; color: #605222; background: #fff2d2 }
-.dev { background: #e6f0ff; color: #2a56a0 }
-.excluded { background: #f1f2f5; color: #5f6572 }
 td small { font-size: 13px }
 #summary { font-size: 13px; margin: 14px 0 48px }
 .empty { color: var(--muted); text-align: center; padding: 60px 14px }
@@ -114,7 +103,6 @@ dialog::backdrop { background: #101e3257 }
 #results button { width: 100%; padding: 10px; border: 0; white-space: normal }
 #results button:enabled:hover { background: #ecf8f5 }
 #selected { padding: 14px; background: #f5f8f9; border-radius: 10px; margin-bottom: 20px }
-#action { display: block; width: 100%; margin: 6px 0 12px }
 #impact { font-size: 13px; line-height: 1.7 }
 #problem, #error { font-size: 14px; color: var(--red); margin: 10px 0; white-space: normal }
 footer { border-top: 1px solid var(--line); padding: 16px 24px; justify-content: end; gap: 10px }

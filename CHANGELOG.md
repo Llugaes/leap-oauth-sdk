@@ -1,5 +1,10 @@
 # 版本记录
 
+## 尚未发布
+
+- 中央名单只维护 Owner。业务仍可独立使用统一登录，按需采纳中央 Owner，并自行管理本站 Owner 和开发者权限。
+- 中央 Dev 退役。v1、v2 旧签名和缓存仍会完整校验，旧字段不再授权。`is_central_developer(user)` 和 `roles(...).central_developer` 兼容返回 `False`，`roles(...).developer` 仅在业务传入 `local_developer=True` 时成立。升级前将仍需要的开发者权限授予对应的本地账号。
+
 ## 0.6.0
 
 - 首次接入 Sakamoto 网页登录可从 [FastAPI 示例](https://github.com/Llugaes/leap-oauth-sdk/blob/main/examples/web_login.py) 开始。示例包括自助声明、授权回调、加密 Cookie、会话续期和本站退出。

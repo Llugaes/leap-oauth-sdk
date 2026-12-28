@@ -15,7 +15,7 @@
 | 客户端、Bot 和安装授权 | [设备登录、委托和安装资格](#设备登录委托和安装资格) |
 | 浏览器只保留随机 SID，凭据存在业务库 | [服务端会话](#服务端会话) |
 | 后台选择人员 | 按需增加原生目录客户端 |
-| 查询中央名单 | 对已验证的员工调用 `runtime.is_central_owner(user)` 或 `runtime.is_central_developer(user)` |
+| 可选采用中央 Owner | [业务授权示例](#中央名单与业务授权)，对已验证的员工调用 `runtime.is_central_owner(user)` |
 | 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
 | Java 后端参考实现 | [Java 接入与跨语言验收](https://github.com/Llugaes/leap-oauth-sdk/blob/main/docs/java-integration.md) |
 
@@ -34,7 +34,7 @@ python -m pip install "leap-oauth-sdk==0.6.0"
 
 ## 新业务接入网页登录
 
-只接登录时，业务提供一份公开的应用声明、一个回调和自己的权限规则。Sakamoto 维护登录身份。应用负责人负责登记，业务自行决定哪些员工有权使用哪些功能。中央 Owner、Dev、通讯录和 MCP 都可按需接入。
+只接登录时，业务提供一份公开的应用声明、一个回调和自己的权限规则。Sakamoto 维护登录身份。应用负责人负责登记，业务自行决定哪些员工有权使用哪些功能。业务还可以按需接入[中央 Owner](#中央名单与业务授权)、通讯录和 MCP。
 
 以下步骤适用于已启用新应用默认 Feishu native v2 的 Sakamoto。安装前准备业务的 HTTPS 域名、负责人的公司邮箱、可信的 Sakamoto 签发地址和管理站地址。开发和生产各用自己的域名与登记。
 
@@ -108,6 +108,8 @@ Sakamoto v2 的 `/me` 示例响应为 `{"account":"feishu:user_id:u123","name":"
         return JSONResponse({"orders": []}, headers=NO_STORE)
 ```
 
+上面的工单接口只认本地名单。即使当前员工是中央 Owner，空名单也会返回 403。若希望中央 Owner 同样能看工单，按[中央名单与业务授权](#中央名单与业务授权)配置签名名单，再把判断改为 `if user.account not in readers and not runtime.is_central_owner(user):`。这项选择在业务代码里完成，应用登记负责人只负责管理登记。
+
 ### 已有应用升级
 
 从 dev12 升级可保留原登记参数、Cookie 名称、加密上下文、密钥和会话存储。先用已有会话验证受保护请求及续期。存量 v1 资源继续沿用原登记，待服务端和业务共同完成 v2 迁移后再接 v2 验票。已有独立 API 或 MCP 资源须分别核对真实资源 URI 和受众，见 [MCP 资源端](#mcp-资源端)。
@@ -160,20 +162,34 @@ runtime.use_shared(trust)  # 短命进程改用 runtime.use_shared(trust, short_
 服务冷启动先读签名缓存，后台立即拉取，默认每 60 秒更新。短命进程第一次读取会同步检查，缓存有效期内复用已有结果。用 `runtime.configuration_status()` 查看当前来源、版本、角色版本和 SDK 版本。健康接口可附加 `runtime.configuration_headers()`。来源为 `seed` 时使用内置 Sakamoto 校验流程，`remote` 表示已读到远端版本，`cache` 表示复用已验证的配置。
 
 - `provider.jws` 使用下文的来源清单，`apps` 填 `["shared"]`，从版本 2 起递增。共享模式保留版本 1 作为 Sakamoto 离线启动基线，只接受 Sakamoto。切换来源时需使用支持目标来源且已锁定新基线的 SDK，或者使用下文的严格模式。
-- 角色清单使用独立的签名密钥和版本号。`owners`、`developers` 是用 `role_key(user)` 计算的精确账号摘要。摘要可以被猜测，请控制读取范围。新清单的 `apps` 填 `{}`。从 dev12 起，两版清单中的旧应用规则只做格式校验。升级前请在各业务核对旧的追加和排除记录，将仍需要的授权或限制保存在业务内。
+- 角色清单使用独立的签名密钥和版本号。`owners` 保存 `role_key(user)` 返回的精确账号摘要。摘要可以被猜测，请控制读取范围。v1 和 v2 均保留兼容字段 `developers: []` 和 `apps: {}`。开发者权限由业务自己管理。
 
 #### 中央名单与业务授权
 
-登录完成后，应用可以只查自己的权限表。希望使用中央名单的应用在验证员工本人身份后按需查询。例如，下面的业务采纳中央 Owner，同时保留独立的本地 Owner。Dev 可以由业务单独授予或停止继承。
+**业务自行决定是否采用中央 Owner，以及开放哪些操作。** 只需要统一登录时，验证员工后直接查询业务自己的权限表。登录成功、应用登记和读取公共配置都不会自动写入或改变业务角色。
+
+采用中央 Owner 时，向部署方获取可信的配置目录和两把公钥，在启动时一次性配置相应应用的运行时。已使用公共配置的业务直接调整原来的 `SharedTrust` 初始化。
 
 ```python
-is_owner = runtime.is_central_owner(user) or local_owner
-is_dev = local_developer or (runtime.is_central_developer(user) and not exclude_developer)
+from leap_oauth_sdk import SharedTrust, for_app
+
+runtime = for_app("example")
+runtime.use_shared(SharedTrust(
+    "https://auth.example.com/sdk", provider_public_bytes, roles_public_bytes,
+    roles_version=2, central_owners=True,
+))
 ```
 
-两项查询只回答当前员工是否在名单中。业务决定哪些操作需要这些权限，在写入前重新检查本人身份、名单和本地权限。仅使用统一登录时，直接沿用业务自己的权限判断。机器和委托请求使用各自的验证入口。
+在每次员工本人请求里，先用 `user = await web.auth.require_user(request)` 取得已验证的身份。假设 `local_owner` 是本站查到的授权，下面两种策略按需选一种。
 
-旧接口 `runtime.roles(user, local_owner=..., local_developer=..., exclude_developer=...)` 保留合并中央与本地授权的行为。使用当前名单的部署应设置 `SharedTrust(..., central_owners=True)`。此时名单缺失或人员被移除后，旧的 `platform_owner` 参数无法恢复中央资格。默认配置仍兼容显式传入当次已验证平台证明的旧调用。
+| 业务规则 | 判断 |
+| --- | --- |
+| 只认本站 Owner | `is_owner = local_owner` |
+| 同时认可中央 Owner 和本站 Owner | `is_owner = local_owner or runtime.is_central_owner(user)` |
+
+`central_owners=True` 要求以当前已验签名单为准，名单缺失或撤销后不能用旧票的 `platform_owner` 恢复权限。默认值 `False` 兼容旧证明。显式调用 `runtime.is_central_owner(user)` 仍会查名单，旧接口 `runtime.roles(user, local_owner=...)` 也会合并中央 Owner。只认本地授权的业务直接使用第一种判断。
+
+开发者权限请直接查业务本地授权。已发布的 `0.6.0` 的 `runtime.roles()` 仍会读取历史中央 Dev。此后的版本保留调用参数和签名校验，`developer` 只取 `local_developer=True`，`exclude_developer` 不影响本地授权。升级前请核对[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
 受保护的中央 Owner 名单页可使用 `runtime.central_owner_accounts(reader, authority=authority)` 或异步的 `await runtime.central_owner_accounts_async(reader, authority=authority)`。`reader` 为 `DirectoryClient`，authority 必须是精确的 `issuer/feishu/tenant`。响应的版本、租户账号摘要及可选旧 issuer 别名必须与当前验签 v2 名单一致。接口仅用于展示，错误抛出 `OAuthSDKError`，不得用于授权。
 
@@ -185,9 +201,9 @@ is_dev = local_developer or (runtime.is_central_developer(user) and not exclude_
 
 从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。v1 的签名类型为 `leap-roles-v1`，含成员或旧规则时最多有效七天，兼容服务负责续签。
 
-v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后仅使用当次平台证明和业务授权。此选项无法识别一直返回相同旧版的站点。
+v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后，启用了 `central_owners=True` 的应用仅保留业务授权，使用兼容模式的应用还可显式提供当次平台证明。此选项无法识别一直返回相同旧版的站点。
 
-管理员可部署独立的[角色管理服务](https://github.com/Llugaes/leap-oauth-sdk/blob/main/apps/role-console/README.md)，通过页面管理中央 Owner 和 Dev。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
+管理员可部署独立的[角色管理服务](https://github.com/Llugaes/leap-oauth-sdk/blob/main/apps/role-console/README.md)，通过页面维护中央 Owner。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
 
 ### 显式签名清单与本地 Provider
 

@@ -11,7 +11,7 @@ from leap_oauth_sdk import ConfigurationError
 from leap_oauth_sdk.shared import verify_roles, verify_roles_v2
 
 from .mirror import Mirror, MirrorError
-from .roster import Roster, rules_from_verified
+from .roster import Roster, has_retired_roles, owner_rules, rules_from_verified
 
 log = logging.getLogger(__name__)
 
@@ -49,65 +49,71 @@ class Publisher:
         self.error = False
         self.exported = 0
 
-    def _retire_overlays(self) -> None:
-        """Replace known legacy overlays without replaying a staged old document."""
+    def _retire_old_roles(self) -> None:
+        """Reconcile already delivered bytes before staging an Owner-only replacement."""
         now = int(time.time())
         with self.roster.transaction() as db:
             row = self.roster.latest(db)
             state = db.execute("SELECT * FROM delivery").fetchone()
             current, active, pending = row["document"], state["active"], state["pending"]
             # Roster.latest already verified the current v2 document.
-            rules = rules_from_verified(current)
-            legacy_files = [raw for raw in (active, pending) if raw]
-            versions = [
-                verify_roles(raw, self.roster.public_key, app="console", now=0)
-                for raw in legacy_files
-            ]
-            if any(doc.effective_at > now for doc in versions):
+            current_rules = rules_from_verified(current)
+            rules = owner_rules(current_rules["owners"])
+            legacy_files = {
+                raw: verify_roles(raw, self.roster.public_key, app="console", now=0)
+                for raw in (active, pending)
+                if raw
+            }
+            if any(doc.effective_at > now for doc in legacy_files.values()):
                 raise ConfigurationError("Publication clock moved backwards")
-            if not rules["apps"]:
+            if not has_retired_roles(current_rules):
                 if not self.legacy and not pending:
                     return
-                if not any(rules_from_verified(raw)["apps"] for raw in legacy_files):
+                if not any(has_retired_roles(rules_from_verified(raw)) for raw in legacy_files):
                     return
+                previous_revision = legacy_files[active].revision if active else 1
                 if (
                     pending
                     and state["target"] == row["revision"]
                     and rules_from_verified(pending) == rules
-                    and (not active or versions[-1].revision > versions[0].revision)
+                    and legacy_files[pending].revision == previous_revision + 1
                 ):
                     # A clean replacement is already staged. Retry the exact bytes.
                     return
-            for name, known in (("roles-v2.jws", None), ("roles.jws", (active, pending))):
-                path = self.directory / name
-                if path.exists():
-                    raw = path.read_bytes()
-                    if known is None:
-                        verify_roles_v2(raw, self.roster.public_key, app="console", now=0)
-                        found = db.execute(
-                            "SELECT 1 FROM policies WHERE document=?", (raw,)
-                        ).fetchone()
-                    else:
-                        found = raw in known
-                    if not found:
-                        raise ConfigurationError("Unknown publication requires reconciliation")
-            # v1 can be ahead due to renewal, or behind after several rapid edits.
+            local_legacy = None
+            local_revision = 0
+            canonical_path = self.directory / "roles-v2.jws"
+            if canonical_path.exists():
+                raw = canonical_path.read_bytes()
+                verify_roles_v2(raw, self.roster.public_key, app="console", now=0)
+                if not db.execute("SELECT 1 FROM policies WHERE document=?", (raw,)).fetchone():
+                    raise ConfigurationError("Unknown publication requires reconciliation")
+            legacy_path = self.directory / "roles.jws"
+            if legacy_path.exists():
+                local_legacy = legacy_path.read_bytes()
+                local_policy = verify_roles(
+                    local_legacy, self.roster.public_key, app="console", now=0
+                )
+                local_revision = local_policy.revision
+                # A successful delivery can leave an older local file if replacement failed.
+                if local_legacy not in legacy_files and (
+                    not active or local_revision >= legacy_files[active].revision
+                ):
+                    raise ConfigurationError("Unknown publication requires reconciliation")
+                if local_policy.effective_at > now:
+                    raise ConfigurationError("Publication clock moved backwards")
             revision = row["revision"] + 1
-            legacy_revision = max((doc.revision for doc in versions), default=1) + 1
 
-        seen = self.mirror.read() if self.mirror else active
-        if self.mirror and seen != active and (pending is None or seen != pending):
-            raise MirrorError("mirror_revision_conflict")
+        seen = active
         if self.mirror:
-            base = (
-                verify_roles(seen, self.roster.public_key, app="console", now=0).revision
-                if seen
-                else 1
-            )
-            if legacy_revision != base + 1:
-                raise MirrorError("mirror_revision_gap")
-
-        rules["apps"] = {}
+            seen = self.mirror.read()
+        elif local_legacy and local_legacy == pending:
+            seen = pending
+        if seen != active and (pending is None or seen != pending):
+            raise MirrorError("mirror_revision_conflict")
+        legacy_revision = (legacy_files[seen].revision if seen else 1) + 1
+        if self.legacy and local_revision >= legacy_revision:
+            raise MirrorError("mirror_revision_gap")
         canonical = self.roster.sign(rules, revision, now, legacy=False)
         replacement = (
             self.roster.sign(rules, legacy_revision, now, legacy=True) if self.legacy else None
@@ -137,6 +143,8 @@ class Publisher:
             return check(data, self.roster.public_key, app="console", now=0).revision
 
         incoming = revision(raw)
+        if has_retired_roles(rules_from_verified(raw)):
+            raise ConfigurationError("Publication contains retired roles")
         if path.exists():
             existing = path.read_bytes()
             if existing == raw:
@@ -165,20 +173,21 @@ class Publisher:
                 if (
                     state["included"] == row["revision"]
                     and old.expires_at > now
-                    and not rules_from_verified(previous)["apps"]
+                    and not has_retired_roles(rules_from_verified(previous))
                 ):
                     self._export(previous, legacy=True)
                     if not pending and old.expires_at > now + 2 * 86400:
                         return row["revision"], previous, None
             if not pending:
                 rules = rules_from_verified(row["document"])
-                rules["apps"] = {}
                 pending = self.roster.sign(rules, old_revision + 1, now, legacy=True)
                 db.execute("UPDATE delivery SET pending=?, target=?", (pending, row["revision"]))
             return row["revision"], previous, pending
 
     def _deliver(self, previous: bytes | None, pending: bytes) -> None:
         job = verify_roles(pending, self.roster.public_key, app="console", now=0)
+        if has_retired_roles(rules_from_verified(pending)):
+            raise ConfigurationError("Publication contains retired roles")
         with self.roster.transaction() as db:
             target = db.execute("SELECT target FROM delivery").fetchone()[0]
             superseded = target != self.roster.latest(db)["revision"]
@@ -208,7 +217,7 @@ class Publisher:
         with self._lock:
             try:
                 self.directory.mkdir(parents=True, exist_ok=True)
-                self._retire_overlays()
+                self._retire_old_roles()
                 # A recovered draft or a concurrent change may require a second publication.
                 for _ in range(3):
                     revision, previous, pending = self._prepare()

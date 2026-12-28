@@ -12,6 +12,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from leap_oauth_sdk import ConfigurationError
 from leap_oauth_sdk.shared import verify_roles
 
+from .roster import has_retired_roles, rules_from_verified
+
 _MAX_BYTES = 65_536
 _MISSING = b'{"detail":"missing_document"}'
 _JOSE = "application/jose"
@@ -103,6 +105,9 @@ class Mirror:
             previous is not None and not isinstance(previous, bytes)
         ):
             raise MirrorError("mirror_invalid_document")
+        self._revision(data)
+        if has_retired_roles(rules_from_verified(data)):
+            raise MirrorError("mirror_retired_roles")
         current = self.read()
         if current is not None and current == data:
             return
