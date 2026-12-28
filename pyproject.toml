@@ -1,6 +1,6 @@
 [project]
 name = "leap-oauth-sdk"
-version = "0.6.0.dev12"
+version = "0.6.0"
 requires-python = ">=3.12"
 description = "Python SDK for Sakamoto OAuth tokens and Keystone gateway user identity"
 authors = [{name = "Llugaes", email = "249094896@qq.com"}]
@@ -8,7 +8,7 @@ license = {file = "LICENSE"}
 readme = "README.md"
 keywords = ["oauth", "jwt", "jwks", "access-token", "sso"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -52,7 +52,7 @@ packages = ["src/leap_oauth_sdk"]
 "testdata/feishu_native_v2_vectors.json" = "leap_oauth_sdk/testdata/feishu_native_v2_vectors.json"
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src/leap_oauth_sdk", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml", "testdata/feishu_native_v2_vectors.json"]
+only-include = ["src/leap_oauth_sdk", "examples/web_login.py", "README.md", "LICENSE", "CHANGELOG.md", "pyproject.toml", "testdata/feishu_native_v2_vectors.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

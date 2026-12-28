@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.0.dev1`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.0`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
 
 ## 最小 MCP 服务
 

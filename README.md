@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前预发行版为 **`0.6.0.dev8`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前正式版为 **`0.6.0`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -11,15 +11,15 @@
 | 统一 ASGI 员工登录验证和目录调用 | [Auth 和 Provider](#统一员工入口) |
 | 已通过 Keystone 网关保护的 Web 或 MCP 员工入口 | [KeystoneAuth](#keystone)，按请求读取员工账号 |
 | 业务自行验证 Sakamoto 的 MCP 调用 | [Resource 与 MCPBinding](#mcp-资源端) |
-| 业务后台统一网页登录 | [WebAuth](#网页回调和续期) 或 [Keystone 独立网页登录](#keystone-独立网页登录) |
+| 业务后台统一网页登录 | [从零接入](#新业务接入网页登录)、[WebAuth](#网页回调和续期) 或 [Keystone 独立网页登录](#keystone-独立网页登录) |
 | 客户端、Bot 和安装授权 | [设备登录、委托和安装资格](#设备登录委托和安装资格) |
 | 浏览器只保留随机 SID，凭据存在业务库 | [服务端会话](#服务端会话) |
 | 后台选择人员 | 按需增加原生目录客户端 |
 | 查询中央名单 | 对已验证的员工调用 `runtime.is_central_owner(user)` 或 `runtime.is_central_developer(user)` |
 | 已有机器调用 | 独立机器 verifier；不能用于人员登录 |
-| Java 后端参考实现 | [Java 接入与跨语言验收](docs/java-integration.md) |
+| Java 后端参考实现 | [Java 接入与跨语言验收](https://github.com/Llugaes/leap-oauth-sdk/blob/main/docs/java-integration.md) |
 
-人员接入无需复制旧人员 Principal、别名、双收、自助绑定或一次性迁移工具。旧描述已移入 [历史归档](docs/archive/README.md)。
+人员接入无需复制旧人员 Principal、别名、双收、自助绑定或一次性迁移工具。旧描述已移入 [历史归档](https://github.com/Llugaes/leap-oauth-sdk/blob/main/docs/archive/README.md)。
 
 <a id="install"></a>
 ## 安装
@@ -27,10 +27,90 @@
 从 PyPI 安装指定版本。
 
 ```bash
-uv add 'leap-oauth-sdk==0.6.0.dev8'
+python -m pip install "leap-oauth-sdk==0.6.0"
 ```
 
-从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](CHANGELOG.md)。
+从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
+
+## 新业务接入网页登录
+
+只接登录时，业务提供一份公开的应用声明、一个回调和自己的权限规则。Sakamoto 维护登录身份。应用负责人负责登记，业务自行决定哪些员工有权使用哪些功能。中央 Owner、Dev、通讯录和 MCP 都可按需接入。
+
+以下步骤适用于已启用新应用默认 Feishu native v2 的 Sakamoto。安装前准备业务的 HTTPS 域名、负责人的公司邮箱、可信的 Sakamoto 签发地址和管理站地址。开发和生产各用自己的域名与登记。
+
+### 1. 发布声明
+
+把 [可运行示例 web_login.py](https://github.com/Llugaes/leap-oauth-sdk/blob/main/examples/web_login.py) 保存到一个空目录。也可从对应版本的源码分发包中取出 `examples/web_login.py`。在该目录的 Python 3.12+ 虚拟环境中执行下面的命令。FastAPI 和 Uvicorn 仅供示例使用。
+
+```bash
+python -m pip install "leap-oauth-sdk==0.6.0" fastapi uvicorn
+export APP_ORIGIN=https://app.example.com
+export APP_NAME="工单查询"
+export APP_CONTACT=owner@example.com
+export AUTH_ISSUER=https://auth.example.com
+python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+请将示例值换成实际地址和邮箱。`APP_ORIGIN` 只含协议和主机名。将业务的 HTTPS 入口反向代理到上面的服务，保留完整路径，关闭回调查询串的访问日志。首次启动时先留空 `FEISHU_TENANT`，此时仅开放下面这份声明，访问 `/login`、`/me` 会返回 404。启用登录后才读取 `AUTH_ISSUER`。Sakamoto 必须能直接 GET 它并收到 200 和 JSON，避免重定向或要求预先登录。
+
+```json
+{
+  "client_id": "https://app.example.com/.well-known/sakamoto-client.json",
+  "client_name": "工单查询",
+  "redirect_uris": ["https://app.example.com/auth/callback"],
+  "contacts": ["owner@example.com"],
+  "resources": []
+}
+```
+
+### 2. 登记并核对签发参数
+
+用 `contacts` 中的员工账号登录 Sakamoto 管理站，打开 `/applications`，选择「登记应用」，提交声明文件的完整 HTTPS 地址。纯网页使用这个地址作为 `client_id`、`audience` 和 `resource`，回调必须与声明逐字一致。
+
+```bash
+curl --fail --get "$AUTH_ISSUER/api/identity/resources/metadata" \
+  --data-urlencode "resource=$APP_ORIGIN/.well-known/sakamoto-client.json"
+```
+
+核对 `issuer` 与预先确认的 `AUTH_ISSUER` 一致，`audience` 和 `resource` 等于声明地址，`sakamoto_identity_contract` 为 `feishu_native_v2`，`allowed_purposes` 包含 `access`。确认 `feishu_tenant` 是本企业的值，固定到业务配置。若返回 `principal_v1`，先向平台核对存量登记。反复登录无法改变签发协议。
+
+### 3. 登录并验收
+
+为本业务生成一次至少 32 字符的高熵 `COOKIE_SECRET`，放入密钥管理并在重启和多副本间保持一致。用原配置加上这两个值重启上面的服务。
+
+```bash
+export FEISHU_TENANT='替换为核对过的 feishu_tenant'
+# COOKIE_SECRET 由部署环境注入。临时演示可在当前终端生成一次
+export COOKIE_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+1. 新浏览器访问 `/me` 得到 401。访问 `/login`，在 Sakamoto 完成飞书登录和首次授权后返回 `/me`。已有中央登录可直接复用。
+2. 页面只返回 `account` 和 `name`。在本租户内用经过验证的 `account` 匹配本地权限，姓名只用于展示。给业务路由加上 `await web.auth.require_user(request)` 和权限判断，未获授权时返回 403。
+3. 短票到期后再次访问 `/me`，应返回同一员工。浏览器在本站同源页面发起 `fetch("/logout", {method: "POST"})`，应返回 204。再访问 `/me` 应返回 401。示例使用 `scope="current"`，仅退出本站会话。用 HTTP 客户端验收时，POST 要携带本站 Cookie 和与 `APP_ORIGIN` 完全一致的 `Origin` 请求头，缺失或不匹配会返回 403。
+
+示例在单进程内保存五分钟的登录事务，回调消费一次，SDK 核对 state、交换授权码并校验身份。多进程部署请用共享缓存实现带过期时间的原子取出并删除。Cookie 模式由 SDK 中间件回写轮换结果。若单个 Cookie 超过浏览器或代理限制，使用下方的[服务端会话](#服务端会话)。
+
+### 4. 给业务接口加权限
+
+Sakamoto v2 的 `/me` 示例响应为 `{"account":"feishu:user_id:u123","name":"张三"}`。名单中保存完整的 `feishu:user_id:u123`，保留大小写。示例固定一个签发方和一个飞书租户，使用 `{issuer}/feishu/{tenant}` 作为 `user.authority`。多来源业务要同时匹配 `(user.authority, user.account)`。已有业务继续用原来的来源值，改名需要同步迁移授权。
+
+在示例的 `create_app()` 内、`return web.auth.middleware(api)` 前加入以下代码。先让 `ORDER_READERS` 留空，已登录员工访问 `/orders` 会得到 403。将 `/me` 返回的完整账号填入 `ORDER_READERS` 后重启服务，保留原密钥，再用同一浏览器访问即可得到 200。多个账号用英文逗号分隔。
+
+```python
+    readers = {key.strip() for key in os.getenv("ORDER_READERS", "").split(",") if key.strip()}
+
+    @api.get("/orders")
+    async def orders(request: Request):
+        user = await web.auth.require_user(request)
+        if user.account not in readers:
+            raise HTTPException(403, "没有工单读取权限", headers=NO_STORE)
+        return JSONResponse({"orders": []}, headers=NO_STORE)
+```
+
+### 已有应用升级
+
+从 dev12 升级可保留原登记参数、Cookie 名称、加密上下文、密钥和会话存储。先用已有会话验证受保护请求及续期。存量 v1 资源继续沿用原登记，待服务端和业务共同完成 v2 迁移后再接 v2 验票。已有独立 API 或 MCP 资源须分别核对真实资源 URI 和受众，见 [MCP 资源端](#mcp-资源端)。
 
 ## 按应用选择鉴权来源
 
@@ -107,7 +187,7 @@ is_dev = local_developer or (runtime.is_central_developer(user) and not exclude_
 
 v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后仅使用当次平台证明和业务授权。此选项无法识别一直返回相同旧版的站点。
 
-管理员可部署独立的[角色管理服务](apps/role-console/README.md)，通过页面管理中央 Owner 和 Dev。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
+管理员可部署独立的[角色管理服务](https://github.com/Llugaes/leap-oauth-sdk/blob/main/apps/role-console/README.md)，通过页面管理中央 Owner 和 Dev。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
 
 ### 显式签名清单与本地 Provider
 
@@ -194,7 +274,7 @@ web = WebAuth(sso, authority="company", directory=reader)
 application = web.auth.middleware(app)
 
 def login():
-    flow = web.start()
+    flow = web.start(explicit=True)
     pending.save(flow)
     return redirect(flow.url)
 
@@ -505,7 +585,7 @@ sso = BrowserSSO(
 )
 ```
 
-`0.6.0.dev1` 的浏览器 profile 仅为 feishu_native_v2，tenant 必填。旧人员 profile、transition/dual 与 SelfBinding 已退出，不因失败换一套身份合同重试。默认也选择 native；显式写出便于核对。
+`BrowserSSO` 仅支持 `feishu_native_v2`，`expected_feishu_tenant` 必填。老应用先核对登记时的协议。验票失败时按错误码处理，避免反复跳转登录。
 
 | 本地路由示例 | 调用 |
 | --- | --- |
@@ -626,7 +706,7 @@ machine = AccessTokenVerifier(
 
 ## Java 与共同验收
 
-Java 端参考 [Java 接入说明](docs/java-integration.md)，用成熟 JWT/JWKS 库实现所需部分。共享 [原生向量](testdata/feishu_native_v2_vectors.json)固定测试时钟并给出完整 header/claims、user_id 和 grant 结果；源码分发包含同一文件，wheel 内位于 leap_oauth_sdk/testdata/。
+Java 端参考 [Java 接入说明](https://github.com/Llugaes/leap-oauth-sdk/blob/main/docs/java-integration.md)，用成熟 JWT/JWKS 库实现所需部分。共享 [原生向量](https://github.com/Llugaes/leap-oauth-sdk/blob/main/testdata/feishu_native_v2_vectors.json)固定测试时钟并给出完整 header/claims、user_id 和 grant 结果；源码分发包含同一文件，wheel 内位于 leap_oauth_sdk/testdata/。
 
 逐例用本地测试密钥签发 JWT，按 signature=tampered 标记破坏签名并核对 accept。不要只验证 JSON 解析；再补 JWKS 轮换/失败、OAuth、MCP challenge、本地权限和真实业务入口联调。SDK 自身测试成功不证明任何业务已发布或全部用户已覆盖。
 
@@ -638,7 +718,7 @@ uv sync --extra dev
 bash scripts/check.sh
 ```
 
-check.sh 同时运行 Python 和浏览器模块测试（Node 20+）。文档修改不要求 Docker 构建、版本号升级、打 tag 或 PyPI 发布。现有机器接口、纯恢复解析和旧版本说明分别保留在 [归档索引](docs/archive/README.md)，不能用历史迁移步骤作为当前登录实现。
+check.sh 同时运行 Python 和浏览器模块测试（Node 20+）。文档修改不要求 Docker 构建、版本号升级、打 tag 或 PyPI 发布。现有机器接口、纯恢复解析和旧版本说明分别保留在 [归档索引](https://github.com/Llugaes/leap-oauth-sdk/blob/main/docs/archive/README.md)，不能用历史迁移步骤作为当前登录实现。
 
 <a id="license"></a>
 ## 许可证

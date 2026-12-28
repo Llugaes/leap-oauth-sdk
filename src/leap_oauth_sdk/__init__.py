@@ -78,7 +78,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.0.dev12"
+__version__ = "0.6.0"
 
 
 def static_dir() -> Path:
