@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.0`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.1`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
 
 ## 最小 MCP 服务
 
@@ -33,7 +33,9 @@
 - token上限16 KiB、严格JWKS上限64 KiB，native leeway不超过60秒；按来源/用途核对寿命和 actor/client 绑定。
 - JWKS 冷启动、未知kid受控刷新、缓存共用与超时；不能每个请求联网取目录或JWKS，不能在失败后接受旧人员票。
 
-需要中央最高管理员时，在已验证的直接用户 access 上等价实现 is_platform_owner；不能直接信裸 claim、Bot/OBO 或探测票。安装资格最高权限有单独的 probe capability，不能用于业务授权。业务不需要复制一份最高管理员 ID 名单。
+业务只接登录时，使用已验证的员工账号查询本站权限。要采用中央 Owner，请对照 Python 的 `runtime.is_native_owner(identity)` 和[中央名单与业务授权](https://github.com/Llugaes/leap-oauth-sdk#中央名单与业务授权)，对当前请求验证本人 access，再按已验签、生效的 v2 名单判断。旧票中的平台证明不能恢复已撤销的中央权限。Bot、OBO 和安装资格探测票均不能用来取得员工本人的 Owner 权限。
+
+开发者权限由业务本地授予。读取带有旧字段的名单时仍须校验完整签名，旧中央 Dev 字段不参与授权。
 
 ## 验收方法
 

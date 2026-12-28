@@ -1,9 +1,10 @@
 # 版本记录
 
-## 尚未发布
+## 0.6.1
 
-- 中央名单只维护 Owner。业务仍可独立使用统一登录，按需采纳中央 Owner，并自行管理本站 Owner 和开发者权限。
-- 中央 Dev 退役。v1、v2 旧签名和缓存仍会完整校验，旧字段不再授权。`is_central_developer(user)` 和 `roles(...).central_developer` 兼容返回 `False`，`roles(...).developer` 仅在业务传入 `local_developer=True` 时成立。升级前将仍需要的开发者权限授予对应的本地账号。
+- 中央名单只维护 Owner。只使用统一登录的业务直接查询本站权限表。`runtime.roles()` 会合并中央 Owner，适用于选择采纳中央名单的业务。
+- 中央 Dev 退役。v1、v2 旧签名和缓存仍会完整校验，旧字段不再授权。`is_central_developer(user)` 和 `roles(...).central_developer` 兼容返回 `False`，`roles(...).developer` 仅在业务传入 `local_developer=True` 时成立。曾依赖中央 Dev 的业务请先将仍需要的开发者权限授予对应的本地账号。
+- 从 0.6.0 升级时，沿用原客户端登记、Cookie 密钥和会话存储，已有有效会话可继续使用和续期。
 
 ## 0.6.0
 

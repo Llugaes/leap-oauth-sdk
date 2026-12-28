@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前正式版为 **`0.6.0`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前正式版为 **`0.6.1`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -27,7 +27,7 @@
 从 PyPI 安装指定版本。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.0"
+python -m pip install "leap-oauth-sdk==0.6.1"
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
@@ -43,7 +43,7 @@ python -m pip install "leap-oauth-sdk==0.6.0"
 把 [可运行示例 web_login.py](https://github.com/Llugaes/leap-oauth-sdk/blob/main/examples/web_login.py) 保存到一个空目录。也可从对应版本的源码分发包中取出 `examples/web_login.py`。在该目录的 Python 3.12+ 虚拟环境中执行下面的命令。FastAPI 和 Uvicorn 仅供示例使用。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.0" fastapi uvicorn
+python -m pip install "leap-oauth-sdk==0.6.1" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_CONTACT=owner@example.com
@@ -189,7 +189,7 @@ runtime.use_shared(SharedTrust(
 
 `central_owners=True` 要求以当前已验签名单为准，名单缺失或撤销后不能用旧票的 `platform_owner` 恢复权限。默认值 `False` 兼容旧证明。显式调用 `runtime.is_central_owner(user)` 仍会查名单，旧接口 `runtime.roles(user, local_owner=...)` 也会合并中央 Owner。只认本地授权的业务直接使用第一种判断。
 
-开发者权限请直接查业务本地授权。已发布的 `0.6.0` 的 `runtime.roles()` 仍会读取历史中央 Dev。此后的版本保留调用参数和签名校验，`developer` 只取 `local_developer=True`，`exclude_developer` 不影响本地授权。升级前请核对[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
+从 `0.6.0` 升级时，如果业务曾依赖中央 Dev，请先把仍需保留的开发者权限授予对应的本地账号。`0.6.1` 继续校验旧名单的完整签名，`is_central_developer(user)` 和 `roles(...).central_developer` 均返回 `False`。`developer` 只取 `local_developer=True`，`exclude_developer` 不影响本地授权。升级前请核对[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
 受保护的中央 Owner 名单页可使用 `runtime.central_owner_accounts(reader, authority=authority)` 或异步的 `await runtime.central_owner_accounts_async(reader, authority=authority)`。`reader` 为 `DirectoryClient`，authority 必须是精确的 `issuer/feishu/tenant`。响应的版本、租户账号摘要及可选旧 issuer 别名必须与当前验签 v2 名单一致。接口仅用于展示，错误抛出 `OAuthSDKError`，不得用于授权。
 
