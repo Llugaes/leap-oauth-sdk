@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.2`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.3`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
 
 ## 只接网页登录
 
@@ -8,14 +8,14 @@
 
 用全新地址从业务登录，完成回调后再查 resource metadata，核对租户、受众、用途与身份协议。验收应覆盖全程零手工登记、已有中央会话复用、无权拒绝、授权后访问、短票续期及本站退出。
 
-## 最小 MCP 服务
+## 从零接 API、MCP 或 OBO 目标
 
-1. 从实际 Sakamoto resource metadata 取得并核对固定 issuer、单值 audience、feishu_tenant、身份合同 feishu_native_v2 和允许用途；保留精确 canonical MCP URI。
-2. 暴露 Protected Resource Metadata；无票返回带 resource_metadata 的 401 OAuth challenge，由 Codex 等 Host 完成 OAuth/刷新。
-3. Java 中间件用成熟 JWT/JWKS 库验证签名和 registered claims，补齐 native.py 的严格人员合同，再构造不可变本地身份。
-4. 将 `(issuer, person_key)` 交给原业务权限代码；姓名/邮箱只作展示，审计记录已验证的人及真实代理。
+1. 固定可信 issuer、飞书租户及业务 HTTPS 源。在 `/.well-known/sakamoto-client.json` 声明同源 `client_id`、名称、在职负责人邮箱、精确 `resources`，纯资源端填写 `redirect_uris: []`。首次登记自动建立 `feishu_native_v2`。
+2. 每个资源提供 RFC 9728 发现文档。将 `/.well-known/oauth-protected-resource` 插入源和原路径之间，根资源省略后缀，其他路径包括尾部斜杠和编码须保留。返回精确 `resource` 与 `authorization_servers: [issuer]`。无票返回带 `resource_metadata` 的 401 Bearer challenge。
+3. API 员工客户端或 MCP Host 使用 DCR 和 PKCE S256，授权请求的 `resource` 为完整 API/MCP URL。OBO 由已有 Bot 使用自己的签发凭据和 Bot 本入口签出的原生员工源票调用 `/api/v2/feishu/token/exchange`，请求精确目标受众和 `purpose=access`。首次成功授权或换票后再按 `?resource=` 读签发端资源元数据。
+4. 用 JWT/JWKS 库及下方合同验证签名、精确 audience、企业、用途与来源。OAuth 员工入口要求本人，OBO 入口检查已验证代理及其来源。将已验证的 `(authority, person_key)` 交给业务权限代码，缺少本地授权返回 403。审计记录已验证的人及真实代理。已有机器身份沿用独立的既有登记与验票入口。
 
-这四步不要求实现 OAuth 服务器、飞书扫码、签票、人员全量同步、Python RPC 服务或业务数据库迁移。若确有旧人员引用，单独核对其同人授权转换，不按姓名/邮箱直接继承权限。
+可直接对照 [Python 资源端和 Bot 调用示例](../README.md#从零发布-apimcp-或-bot-委托资源) 的公开文档和请求。业务只需实现对应的 HTTP 路由、验票和授权。
 
 ## 参考源码
 

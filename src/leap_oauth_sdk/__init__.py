@@ -68,6 +68,7 @@ from .resource import (
     audit_fields,
     require_proof,
 )
+from .resource_declaration import ResourceDeclaration
 from .runtime import AppRuntime, Provider, for_app
 from .shared import Roles, SharedTrust, role_key
 from .tokens import (
@@ -78,7 +79,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.2"
+__version__ = "0.6.3"
 
 
 def static_dir() -> Path:
@@ -149,6 +150,7 @@ __all__ = [
     "RequestProof",
     "Resource",
     "ResourceBrowserVerifier",
+    "ResourceDeclaration",
     "ResourceProvider",
     "Retryable",
     "SakamotoProvider",
