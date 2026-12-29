@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-当前正式版为 **`0.6.1`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
+当前正式版为 **`0.6.2`**，需要 Python 3.12 或更高版本。SDK 的配置由业务原有配置层传入。
 
 ## 先选要接入的功能
 
@@ -27,31 +27,34 @@
 从 PyPI 安装指定版本。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.1"
+python -m pip install "leap-oauth-sdk==0.6.2"
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
 ## 新业务接入网页登录
 
-只接登录时，业务提供一份公开的应用声明、一个回调和自己的权限规则。Sakamoto 维护登录身份。应用负责人负责登记，业务自行决定哪些员工有权使用哪些功能。业务还可以按需接入[中央 Owner](#中央名单与业务授权)、通讯录和 MCP。
+**业务发布声明，员工从业务发起首次登录，Sakamoto 自动登记。** 无需先登录管理站、提交登记请求或等管理员创建客户端。首次授权时，Sakamoto 读取声明，校验负责人和回调，再建立应用和 `feishu_native_v2` 签发配置。员工按提示确认授权。业务自己管理权限，也可以选择采用[中央 Owner](#中央名单与业务授权)。
 
-以下步骤适用于已启用新应用默认 Feishu native v2 的 Sakamoto。安装前准备业务的 HTTPS 域名、负责人的公司邮箱、可信的 Sakamoto 签发地址和管理站地址。开发和生产各用自己的域名与登记。
+### 1. 一次启动声明和登录
 
-### 1. 发布声明
+把 [web_login.py](https://github.com/Llugaes/leap-oauth-sdk/blob/main/examples/web_login.py) 保存到空目录，或从对应版本的源码包取出 `examples/web_login.py`。准备 Python 3.12+ 虚拟环境、业务 HTTPS 域名和在职负责人的公司邮箱。开发和生产使用不同域名。
 
-把 [可运行示例 web_login.py](https://github.com/Llugaes/leap-oauth-sdk/blob/main/examples/web_login.py) 保存到一个空目录。也可从对应版本的源码分发包中取出 `examples/web_login.py`。在该目录的 Python 3.12+ 虚拟环境中执行下面的命令。FastAPI 和 Uvicorn 仅供示例使用。
+从部署环境的可信配置取得本组织的签发地址 `AUTH_ISSUER` 和飞书企业标识 `FEISHU_TENANT`。同一环境的应用可以共用这两个值。请在首次启动前固定它们，避免从待验证的令牌推断租户。替换下面的示例值，生产环境从密钥管理注入本业务独有的 `COOKIE_SECRET`，至少 32 字符，在重启和多副本之间保持一致。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.1" fastapi uvicorn
+python -m pip install "leap-oauth-sdk==0.6.2" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_CONTACT=owner@example.com
 export AUTH_ISSUER=https://auth.example.com
+export FEISHU_TENANT='替换为本组织的飞书企业标识'
+# 仅本地演示时在当前终端生成一次，重启复用
+export COOKIE_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
 python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-请将示例值换成实际地址和邮箱。`APP_ORIGIN` 只含协议和主机名。将业务的 HTTPS 入口反向代理到上面的服务，保留完整路径，关闭回调查询串的访问日志。首次启动时先留空 `FEISHU_TENANT`，此时仅开放下面这份声明，访问 `/login`、`/me` 会返回 404。启用登录后才读取 `AUTH_ISSUER`。Sakamoto 必须能直接 GET 它并收到 200 和 JSON，避免重定向或要求预先登录。
+`APP_ORIGIN` 只含 HTTPS 协议和主机名。业务反向代理保留完整路径，关闭回调查询串的访问日志。将声明文件放在登录保护之外，让 Sakamoto 从其所在网络直接 GET `https://app.example.com/.well-known/sakamoto-client.json`，收到 HTTP 200 和如下 JSON。示例已提供该路由。
 
 ```json
 {
@@ -63,31 +66,26 @@ python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
 }
 ```
 
-### 2. 登记并核对签发参数
+纯网页的 `client_id`、`audience` 和 `resource` 都用声明文件的完整地址，回调必须同源并逐字匹配。`contacts` 用于识别负责人，首次登录的员工可以是其他人。若出现 `manifest_timeout`，从签发服务侧检查 DNS、公网连通性、TLS、重定向和登录拦截，修复后重试业务登录。管理站也要从同一网络读取声明。
 
-用 `contacts` 中的员工账号登录 Sakamoto 管理站，打开 `/applications`，选择「登记应用」，提交声明文件的完整 HTTPS 地址。纯网页使用这个地址作为 `client_id`、`audience` 和 `resource`，回调必须与声明逐字一致。
+### 2. 从业务发起首次登录
+
+用一个从未登记的业务地址验收。全新浏览器访问 `/me` 应得到 401。打开业务的 `/login`，示例用授权码和 PKCE S256 发起授权。已有中央登录可以复用，首次登录按提示完成飞书认证。未审核的应用会要求用户确认。回到 `/me` 后应看到当前员工的 `account` 和 `name`。
+
+验收时只走业务登录入口。若曾预先建应用、调用登记接口或在管理站提交声明，请换一个全新的业务地址重新验证自动登记。
+
+### 3. 登录后核对结果
+
+在签发服务上查询这次登录产生的记录。以下命令只做核对。
 
 ```bash
 curl --fail --get "$AUTH_ISSUER/api/identity/resources/metadata" \
   --data-urlencode "resource=$APP_ORIGIN/.well-known/sakamoto-client.json"
 ```
 
-核对 `issuer` 与预先确认的 `AUTH_ISSUER` 一致，`audience` 和 `resource` 等于声明地址，`sakamoto_identity_contract` 为 `feishu_native_v2`，`allowed_purposes` 包含 `access`。确认 `feishu_tenant` 是本企业的值，固定到业务配置。若返回 `principal_v1`，先向平台核对存量登记。反复登录无法改变签发协议。
+核对 `issuer`、`feishu_tenant` 与启动配置一致，`audience` 和 `resource` 等于声明地址，`sakamoto_identity_contract` 为 `feishu_native_v2`，`allowed_purposes` 包含 `access`。若返回 `principal_v1`，核对原有登记及迁移进度。
 
-### 3. 登录并验收
-
-为本业务生成一次至少 32 字符的高熵 `COOKIE_SECRET`，放入密钥管理并在重启和多副本间保持一致。用原配置加上这两个值重启上面的服务。
-
-```bash
-export FEISHU_TENANT='替换为核对过的 feishu_tenant'
-# COOKIE_SECRET 由部署环境注入。临时演示可在当前终端生成一次
-export COOKIE_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
-python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
-```
-
-1. 新浏览器访问 `/me` 得到 401。访问 `/login`，在 Sakamoto 完成飞书登录和首次授权后返回 `/me`。已有中央登录可直接复用。
-2. 页面只返回 `account` 和 `name`。在本租户内用经过验证的 `account` 匹配本地权限，姓名只用于展示。给业务路由加上 `await web.auth.require_user(request)` 和权限判断，未获授权时返回 403。
-3. 短票到期后再次访问 `/me`，应返回同一员工。浏览器在本站同源页面发起 `fetch("/logout", {method: "POST"})`，应返回 204。再访问 `/me` 应返回 401。示例使用 `scope="current"`，仅退出本站会话。用 HTTP 客户端验收时，POST 要携带本站 Cookie 和与 `APP_ORIGIN` 完全一致的 `Origin` 请求头，缺失或不匹配会返回 403。
+短票到期后再次访问 `/me`，应返回同一员工。在本站页面发起 `fetch("/logout", {method: "POST"})` 应返回 204，再访问 `/me` 应返回 401。示例使用 `scope="current"`，仅退出本站会话。用 HTTP 客户端验收时，POST 要携带本站 Cookie 和与 `APP_ORIGIN` 完全一致的 `Origin` 请求头，缺失或不匹配会返回 403。
 
 示例在单进程内保存五分钟的登录事务，回调消费一次，SDK 核对 state、交换授权码并校验身份。多进程部署请用共享缓存实现带过期时间的原子取出并删除。Cookie 模式由 SDK 中间件回写轮换结果。若单个 Cookie 超过浏览器或代理限制，使用下方的[服务端会话](#服务端会话)。
 
@@ -108,11 +106,11 @@ Sakamoto v2 的 `/me` 示例响应为 `{"account":"feishu:user_id:u123","name":"
         return JSONResponse({"orders": []}, headers=NO_STORE)
 ```
 
-上面的工单接口只认本地名单。即使当前员工是中央 Owner，空名单也会返回 403。若希望中央 Owner 同样能看工单，按[中央名单与业务授权](#中央名单与业务授权)配置签名名单，再把判断改为 `if user.account not in readers and not runtime.is_central_owner(user):`。这项选择在业务代码里完成，应用登记负责人只负责管理登记。
+上面的工单接口只认本地名单。即使当前员工是中央 Owner，空名单也会返回 403。若希望中央 Owner 同样能看工单，按[中央名单与业务授权](#中央名单与业务授权)配置签名名单，再把判断改为 `if user.account not in readers and not runtime.is_central_owner(user):`。这项选择在业务代码里完成，应用负责人管理声明。
 
 ### 已有应用升级
 
-从 dev12 升级可保留原登记参数、Cookie 名称、加密上下文、密钥和会话存储。先用已有会话验证受保护请求及续期。存量 v1 资源继续沿用原登记，待服务端和业务共同完成 v2 迁移后再接 v2 验票。已有独立 API 或 MCP 资源须分别核对真实资源 URI 和受众，见 [MCP 资源端](#mcp-资源端)。
+从 0.6.0、0.6.1 或 dev12 升级可保留原登记参数、Cookie 名称、加密上下文、密钥和会话存储。先用已有会话验证受保护请求及续期。存量 v1 资源继续沿用原登记，待服务端和业务共同完成 v2 迁移后再接 v2 验票。已有独立 API 或 MCP 资源须分别核对真实资源 URI 和受众，见 [MCP 资源端](#mcp-资源端)。
 
 ## 按应用选择鉴权来源
 
@@ -138,7 +136,7 @@ async def select_member(request, query):
 
 ### 本地 Provider
 
-使用 `for_app(name, requires=(... ,))` 登记应用实际需要的操作。对状态对象使用 `runtime.bind("web.stored", StoredSite, settings, ...).current()` 或 `runtime.bind("web.bearer", BearerSite, settings).current()`，两个类型来自 `leap_oauth_sdk.sites`。对无状态操作使用 `runtime.call(operation, default, *args, **kwargs)`。SDK 只将参数传给选定的实现，未登记的操作会被拒绝。用 `runtime.middleware` 绑定整个 HTTP 请求，定时任务和客户端用 `with runtime.pin():` 包住一次操作。已在 `ApplicationAuth` 中绑定的请求无需再次包裹。
+使用 `for_app(name, requires=(... ,))` 声明应用实际需要的操作。对状态对象使用 `runtime.bind("web.stored", StoredSite, settings, ...).current()` 或 `runtime.bind("web.bearer", BearerSite, settings).current()`，两个类型来自 `leap_oauth_sdk.sites`。对无状态操作使用 `runtime.call(operation, default, *args, **kwargs)`。SDK 只将参数传给选定的实现，未登记的操作会被拒绝。用 `runtime.middleware` 绑定整个 HTTP 请求，定时任务和客户端用 `with runtime.pin():` 包住一次操作。已在 `ApplicationAuth` 中绑定的请求无需再次包裹。
 
 适配包在本机声明入口，包内工厂按应用名返回 `Provider("company", {"auth.entry": build_auth})`。这里的 `build_auth` 是已绑定本地配置、无参数、返回完整认证对象的函数。也可以由部署初始化代码调用 `runtime.configure(source, providers=(provider,))`。同一应用只启用清单当前选中的来源。凭据、配置公钥和适配代码由部署管理。
 
@@ -189,7 +187,7 @@ runtime.use_shared(SharedTrust(
 
 `central_owners=True` 要求以当前已验签名单为准，名单缺失或撤销后不能用旧票的 `platform_owner` 恢复权限。默认值 `False` 兼容旧证明。显式调用 `runtime.is_central_owner(user)` 仍会查名单，旧接口 `runtime.roles(user, local_owner=...)` 也会合并中央 Owner。只认本地授权的业务直接使用第一种判断。
 
-从 `0.6.0` 升级时，如果业务曾依赖中央 Dev，请先把仍需保留的开发者权限授予对应的本地账号。`0.6.1` 继续校验旧名单的完整签名，`is_central_developer(user)` 和 `roles(...).central_developer` 均返回 `False`。`developer` 只取 `local_developer=True`，`exclude_developer` 不影响本地授权。升级前请核对[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
+从 `0.6.0` 升级时，如果业务曾依赖中央 Dev，请先把仍需保留的开发者权限授予对应的本地账号。`0.6.2` 继续校验旧名单的完整签名，`is_central_developer(user)` 和 `roles(...).central_developer` 均返回 `False`。`developer` 只取 `local_developer=True`，`exclude_developer` 不影响本地授权。升级前请核对[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
 受保护的中央 Owner 名单页可使用 `runtime.central_owner_accounts(reader, authority=authority)` 或异步的 `await runtime.central_owner_accounts_async(reader, authority=authority)`。`reader` 为 `DirectoryClient`，authority 必须是精确的 `issuer/feishu/tenant`。响应的版本、租户账号摘要及可选旧 issuer 别名必须与当前验签 v2 名单一致。接口仅用于展示，错误抛出 `OAuthSDKError`，不得用于授权。
 
@@ -584,20 +582,23 @@ config = LeapAuthConfig(issuer="https://auth.example.com", audience="registered-
 <a id="browser-sign-in"></a>
 ## 按需接网页登录
 
-每个业务与环境使用自己的已登记 public client、精确 callback/resource。浏览器做 authorization code + PKCE S256，后端交换 code；浏览器凭据不出现在 URL。
+新网页用[首次登录自动登记](#新业务接入网页登录)。每个环境使用自己的声明地址，已有应用继续使用原 client、audience、callback 和 resource。浏览器走授权码和 PKCE S256，后端交换授权码。
 
 ```python
+import os
+
 from leap_oauth_sdk import BrowserClientConfig, BrowserSSO, LeapAuthConfig
 
+client = "https://app.example.com/.well-known/sakamoto-client.json"
 sso = BrowserSSO(
-    LeapAuthConfig(issuer="https://auth.example.com", audience="registered-audience"),
+    LeapAuthConfig(issuer="https://auth.example.com", audience=client),
     BrowserClientConfig(
-        client_id="registered-web-client",
+        client_id=client,
         redirect_uri="https://app.example.com/auth/callback",
-        resource="https://app.example.com/mcp/",
+        resource=client,
     ),
     token_profile="feishu_native_v2",
-    expected_feishu_tenant="registered-tenant",
+    expected_feishu_tenant=os.environ["FEISHU_TENANT"],
 )
 ```
 

@@ -1,5 +1,6 @@
-"""单进程网页示例。运行和登记步骤见 README 的「新业务接入网页登录」。"""
+"""单进程网页示例。首次登录自动登记，见 README 的「新业务接入网页登录」。"""
 
+import logging
 import os
 import secrets
 import time
@@ -37,22 +38,28 @@ def session_header(value: str, age: int) -> bytes:
 def create_app():
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-    @api.get(MANIFEST)
+    name = os.environ["APP_NAME"]
+    contact = os.environ["APP_CONTACT"]
+
+    @api.api_route(MANIFEST, methods=["GET", "HEAD"])
     async def manifest():
         return {
             "client_id": CLIENT,
-            "client_name": os.environ["APP_NAME"],
+            "client_name": name,
             "redirect_uris": [CALLBACK],
-            "contacts": [os.environ["APP_CONTACT"]],
+            "contacts": [contact],
             "resources": [],
         }
 
-    # 首次登记时先对外提供声明，拿到并核对租户后再启用登录。
-    if not os.environ.get("FEISHU_TENANT"):
+    # 兼容旧部署的纯声明模式。新业务一次配置完成，首次授权时自动登记。
+    tenant = os.environ.get("FEISHU_TENANT")
+    if not tenant:
+        logging.getLogger(__name__).warning(
+            "缺少 FEISHU_TENANT，仅提供应用声明。请配置可信租户后启用登录。"
+        )
         return api
 
     issuer = os.environ["AUTH_ISSUER"].rstrip("/")
-    tenant = os.environ["FEISHU_TENANT"]
     sso = BrowserSSO(
         LeapAuthConfig(issuer=issuer, audience=CLIENT),
         BrowserClientConfig(client_id=CLIENT, redirect_uri=CALLBACK, resource=CLIENT),
