@@ -14,6 +14,7 @@ from .existing import ExistingAccess
 from .facade import Auth, EmployeeActor
 from .keystone.middleware import ASGIApp
 from .mcp import MCPBinding
+from .profiles import user_profile
 from .resource import DelegatedActor, Resource
 from .resource_declaration import https_url, metadata_path, serve_documents
 from .runtime import AppRuntime, Binding, Dispatch, for_app
@@ -25,6 +26,11 @@ class _Entry(Protocol):
     def middleware(self, app: ASGIApp) -> ASGIApp: ...
 
     async def require_user(self, request: Request) -> User: ...
+
+
+@runtime_checkable
+class _ProfileEntry(Protocol):
+    async def current_user(self, request: Request) -> User: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -203,6 +209,17 @@ class AppAccess:
         if self._kind == "obo":
             raise Forbidden("delegated_required", "Expected a delegated request")
         return await self._select().require_user(request)
+
+    async def current_user(self, request: Request) -> User:
+        """Display the current employee with optional directory enrichment."""
+        if self._kind == "obo":
+            raise Forbidden("delegated_required", "Expected a delegated request")
+        entry = self._select()
+        if isinstance(entry, ResourceEndpoint):
+            return await entry.auth.current_user(request)
+        if isinstance(entry, _ProfileEntry):
+            return await entry.current_user(request)
+        return user_profile(await entry.require_user(request))
 
     def account_in(self, user: User, accounts: Collection[str]) -> bool:
         """Match scoped role keys. Only the original source owns legacy account strings."""

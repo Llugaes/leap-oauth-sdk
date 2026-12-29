@@ -5,7 +5,7 @@ requires-python = ">=3.12"
 description = "Standalone administration service for signed Leap business roles"
 dependencies = [
     "fastapi>=0.115,<1",
-    "leap-oauth-sdk>=0.6.0.dev9,<0.7",
+    "leap-oauth-sdk>=0.6.4.dev3,<0.7",
     "uvicorn>=0.32,<1",
 ]
 

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from ._bearer import extract_token
 from .browser import BrowserSSO
@@ -20,16 +20,22 @@ from .keystone import KeystoneAuth
 from .keystone.gateway import IDENTITY_HEADERS
 from .native import DirectoryClient, NativeAccessTokenVerifier, NativeIdentity
 
+if TYPE_CHECKING:
+    from .facade import EmployeeDirectory
+
 
 class KeystoneProvider:
     """Only for a backend reachable through a trusted, header-replacing gateway."""
 
     credential_headers = IDENTITY_HEADERS
 
-    def __init__(self, *, authority: str, app_id: str):
+    def __init__(
+        self, *, authority: str, app_id: str, directory: "EmployeeDirectory | None" = None
+    ):
         validate_setting(authority, "authority")
         self._authority = authority
         self._gateway = KeystoneAuth(app_id=app_id)
+        self.directory = directory
 
     @property
     def authority(self) -> str:

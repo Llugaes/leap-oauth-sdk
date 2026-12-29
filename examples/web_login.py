@@ -15,8 +15,8 @@ def create_app():
 
     @api.get("/me")
     async def me(request: Request) -> dict[str, str | None]:
-        user = await login.require_user(request)
-        return {"account": user.account, "name": user.display_name}
+        user = await login.current_user(request)
+        return {"account": user.account, "name": user.display_name, "email": user.email}
 
     @api.get("/orders")
     async def orders(request: Request):

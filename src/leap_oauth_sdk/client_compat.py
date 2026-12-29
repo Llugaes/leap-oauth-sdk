@@ -6,7 +6,7 @@ import base64
 import json
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NoReturn, cast
 
 import jwt
@@ -40,11 +40,67 @@ from .device import (
     validate_device_start,
     wait_for_device,
 )
+from .employee import User, validate_key
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .native import NativeIdentity
+from .profiles import user_profile
 from .runtime import AppRuntime
 
 DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
+
+
+def exact_directory_rows(accounts: Sequence[str], rows: object) -> dict[str, Mapping[str, Any]]:
+    """Index legacy validation responses by exact submitted account, allowing missing rows."""
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of directory rows")
+    requested = set(accounts)
+    indexed: dict[str, Mapping[str, Any]] = {}
+    for value in cast(list[object], rows):
+        if not isinstance(value, Mapping):
+            raise ValueError("Expected a directory row")
+        row = cast(Mapping[str, Any], value)
+        account = validate_key(row.get("subject_id"), "directory account")
+        if account not in requested or account in indexed:
+            raise ValueError("Unexpected or duplicate directory account")
+        indexed[account] = row
+    return indexed
+
+
+def directory_user(authority: str, account: str, row: Mapping[str, Any]) -> User:
+    """Project a picker or validation response for display, without inferring identity."""
+    sources = [row]
+    for key in ("principal", "directory_user"):
+        nested = row.get(key)
+        if isinstance(nested, Mapping):
+            sources.append(cast(Mapping[str, Any], nested))
+    # Legacy picker rows carry a null subject until the selection is resolved.
+    for source in sources:
+        if source.get("subject_id") not in (None, account) or source.get("authority") not in (
+            None,
+            authority,
+        ):
+            return User(authority, account)
+
+    def text(field: str) -> str | None:
+        for source in sources:
+            value = source.get(field)
+            if isinstance(value, str) and value.strip():
+                return value
+        return None
+
+    path = row.get("department_path")
+    if not isinstance(path, (list, tuple)) or not path:
+        department = text("department")
+        path = (department,) if department else ()
+    return user_profile(
+        User(
+            authority,
+            account,
+            text("display_name") or text("name"),
+            text("email"),
+            department_path=tuple(cast(Sequence[str], path)),
+        )
+    )
 
 
 class SakamotoClientError(RuntimeError):

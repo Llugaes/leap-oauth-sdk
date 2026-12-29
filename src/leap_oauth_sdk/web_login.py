@@ -144,13 +144,19 @@ class WebLogin:
         self._pending: dict[str, tuple[float, AuthorizationRequest]] = {}
         self._lock = Lock()
 
-    async def require_user(self, request: Request) -> User:
+    def _private_web(self, request: Request) -> WebAuth:
         scope = request.scope
         if isinstance(scope, MutableMapping):
             scope[_PRIVATE] = True
         if self._browser is None:
             raise _DeclarationOnly("web_login_unavailable", "Web login is not configured")
-        return await self._browser[0].auth.require_user(request)
+        return self._browser[0]
+
+    async def require_user(self, request: Request) -> User:
+        return await self._private_web(request).auth.require_user(request)
+
+    async def current_user(self, request: Request) -> User:
+        return await self._private_web(request).auth.current_user(request)
 
     def middleware(self, app: ASGIApp) -> ASGIApp:
         if self._browser is None:

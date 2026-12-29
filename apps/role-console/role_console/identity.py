@@ -30,6 +30,7 @@ from leap_oauth_sdk import (
     User,
     WebAuth,
     role_key,
+    user_profile,
 )
 from leap_oauth_sdk.config import split_endpoint
 from leap_oauth_sdk.native import DirectoryClient, DirectoryPerson
@@ -216,7 +217,8 @@ class Identity:
         stored_key = None
         if self._stored_site_issuer:
             stored_key = role_key(User(self._stored_site_issuer, candidate.user.account))
-        return Person(candidate.user, fingerprint, candidate.department_path, stored_key)
+        person = user_profile(candidate)
+        return Person(person, fingerprint, person.department_path, stored_key)
 
     @staticmethod
     def _set_cookie(response: Response, name: str, value: str, age: int) -> None:

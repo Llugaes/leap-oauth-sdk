@@ -1,9 +1,10 @@
 from dataclasses import replace
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from leap_oauth_sdk import LeapAuthConfig, OAuthSDKError, User, role_key
+from leap_oauth_sdk import AppAccess, LeapAuthConfig, OAuthSDKError, User, role_key
 from leap_oauth_sdk.native import DirectoryClient
 
 from .test_roles_v2 import runtime
@@ -29,6 +30,27 @@ def make_case(setup, handler):
         async_http_client=httpx.AsyncClient(transport=transport),
     )
     return rt, reader, write
+
+
+async def test_owner_accounts_verify_the_signed_alias_of_an_existing_site(setup):
+    rt, reader, write = make_case(
+        setup,
+        lambda _: httpx.Response(
+            200,
+            json={
+                "revision": rt.configuration_status()["roles_revision"],
+                "authority": AUTHORITY,
+                "accounts": [ACCOUNT],
+            },
+        ),
+    )
+    access = AppAccess.existing("existing-site", features=("stored",))
+    access.runtime = rt
+    site = SimpleNamespace(authority=ISSUER, directory_authority=AUTHORITY, directory_client=reader)
+    assert await access.site_owner_accounts(site) == ({ACCOUNT}, True)
+    write(3, owners=[role_key(User(AUTHORITY, ACCOUNT))])
+    rt.refresh()
+    assert await access.site_owner_accounts(site) == (set(), False)
 
 
 def test_signed_tenant_and_legacy_alias_sync_and_async(setup):

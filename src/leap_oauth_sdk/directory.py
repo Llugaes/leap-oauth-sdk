@@ -68,6 +68,10 @@ class Candidate:
 
     def __post_init__(self) -> None:
         validate_key(self.status, "status")
+        if cast(object, self.department_path) is None:
+            object.__setattr__(self, "department_path", ())
+        if cast(object, self.departments) is None:
+            object.__setattr__(self, "departments", ())
         if any(not _nonempty_text(part) for part in self.department_path):
             raise ValueError("department_path entries must be nonempty strings")
         _validate_departments(self.departments)
@@ -100,6 +104,13 @@ class LookupResult:
                 raise ValueError("lookup result account must match candidate account")
         elif self.candidate is not None:
             raise ValueError("non-found lookup result must not include a candidate")
+
+
+def validate_lookup_rows(rows: object) -> None:
+    if not isinstance(rows, Sequence) or not all(
+        isinstance(row, LookupResult) for row in cast(Sequence[object], rows)
+    ):
+        raise InvalidResponse("directory_rows_invalid", "Expected directory lookup results")
 
 
 @dataclass(frozen=True, slots=True)

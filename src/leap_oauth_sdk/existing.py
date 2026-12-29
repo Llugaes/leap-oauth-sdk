@@ -8,10 +8,12 @@ from functools import cached_property
 from typing import Literal
 
 from .cookie_session import CookieCipher, SessionStore
-from .employee import Request
+from .directory import LookupResult, SakamotoDirectory, validate_lookup_rows
+from .employee import Request, User
 from .errors import ConfigurationError
 from .keystone.middleware import ASGIApp
 from .portal_entry import PortalEntry
+from .profiles import complete_profile, user_profile
 from .resource_auth import (
     BROWSER_OPERATIONS,
     DIRECTORY_OPERATIONS,
@@ -24,7 +26,7 @@ from .resource_auth import (
 from .runtime import Binding, Dispatch, for_app
 from .shared import SharedTrust
 from .sites import BearerSite, BrowserConfiguration, StoredSite
-from .web_entry import BrowserEntry, DirectoryEntry, account_key
+from .web_entry import BrowserEntry, DirectoryEntry, SiteDirectory, account_key
 
 # Validate every operation an application needs before accepting a new signed selection.
 _FEATURES = {
@@ -124,6 +126,47 @@ class ExistingAccess:
         return DirectoryEntry(
             self.runtime, authority=authority, check_account=self.runtime.require_unscoped_account
         )
+
+    async def site_profile(
+        self, site: StoredSite | BearerSite, user: User, *, require_active: bool = False
+    ) -> User:
+        """Fill display fields for a verified site session. Never change its account."""
+        if getattr(site, "authority", None) != user.authority:
+            return user_profile(user)
+        reader = getattr(site, "directory", None)
+        if isinstance(site, StoredSite):
+            reader = SakamotoDirectory(site.directory_client, authority=site.authority)
+        if reader is None or not callable(getattr(reader, "lookup_many", None)):
+            reader = SiteDirectory(self.directory(authority=user.authority))
+        if getattr(reader, "authority", None) != user.authority:
+            return user_profile(user)
+
+        async def lookup(*, accounts: tuple[str, ...]) -> tuple[LookupResult, ...]:
+            rows: tuple[LookupResult, ...] = await reader.lookup_many(accounts=accounts)
+            validate_lookup_rows(rows)
+            if require_active and any(
+                row.candidate is None or row.candidate.status != "active" for row in rows
+            ):
+                return ()
+            return rows
+
+        return await complete_profile(user, lookup=lookup)
+
+    async def site_owner_accounts(self, site: StoredSite) -> tuple[frozenset[str], bool]:
+        """List signed site accounts for display, checking legacy issuer-only aliases."""
+        with self.pin() as selected:
+            if selected.provider is not None:
+                owners = await self.runtime.central_owner_accounts_async(
+                    None, authority=site.authority
+                )
+                return owners, True
+            owners = await self.runtime.central_owner_accounts_async(
+                site.directory_client, authority=site.directory_authority
+            )
+            aliases = frozenset(
+                key for key in owners if self.runtime.is_central_owner(User(site.authority, key))
+            )
+            return aliases, aliases == owners
 
     def account_key(self, value: str, *, kind: Literal["account", "binding"] = "account") -> str:
         return account_key(self.runtime, value, kind=kind)

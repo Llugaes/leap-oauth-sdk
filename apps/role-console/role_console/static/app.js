@@ -31,17 +31,17 @@ function toast(text) {
   state.notice = setTimeout(() => message("#toast"), 3500);
 }
 function label(person) {
-  return person.name || person.account || "历史成员 " + person.key.slice(0, 10);
+  return person.name || person.email || person.account || "历史成员 " + person.key.slice(0, 10);
 }
-function member(person, details = false) {
+function member(person, peers = []) {
   const line = el("div", undefined, "person");
   const initial = Array.from(label(person))[0].toUpperCase();
   const info = el("div");
   info.append(el("strong", label(person)));
-  const account = person.account || person.key;
-  if (person.email) info.append(el("small", person.email));
-  if (details || !person.email) info.append(el("small", account));
-  if (details && person.departments?.length) info.append(el("small", person.departments.join(" / ")));
+  if (person.email && person.email !== label(person)) info.append(el("small", person.email));
+  const ambiguous = peers.some(other => other.key !== person.key &&
+    label(other) === label(person) && other.email === person.email);
+  if (ambiguous && person.account) info.append(el("small", person.account));
   line.append(el("span", initial, "avatar c" + (parseInt(person.key[0], 16) % 4)), info);
   return line;
 }
@@ -115,14 +115,13 @@ function table(headers, style) {
 function renderMembers(query) {
   const data = state.data;
   const keys = data.rules.owners;
-  const body = table(["成员", "角色与来源", "账号", "操作"], "members");
-  for (const key of keys) {
-    const person = key === data.me.key ? data.me : data.people[key];
+  const body = table(["成员", "角色", "操作"], "members");
+  const people = keys.map(key => key === data.me.key ? data.me : data.people[key] || {key});
+  for (const person of people) {
     if (!matches(person, query)) continue;
     const row = body.insertRow();
-    row.insertCell().append(member(person));
+    row.insertCell().append(member(person, people));
     row.insertCell().append(el("span", "中央 Owner", "tag"));
-    row.insertCell().append(el("small", person.account || key));
     const button = el("button", "移除", "link");
     button.setAttribute("aria-label", "移除 " + label(person));
     button.onclick = () => openEditor(person);
@@ -198,7 +197,7 @@ function selectPerson(person) {
   $("#picker").hidden = true;
   $("#choice").hidden = false;
   $("#again").hidden = state.editing;
-  $("#selected").replaceChildren(member(person, true));
+  $("#selected").replaceChildren(member(person));
   const existing = state.data.rules.owners.includes(person.key);
   const attaching = !state.editing && existing && !state.data.people[person.key]?.account;
   const action = state.editing ? "remove-owner" : (!existing || attaching ? "add-owner" : null);
@@ -231,7 +230,7 @@ function search() {
       list.replaceChildren();
       for (const person of people) {
         const button = el("button");
-        button.append(member(person, true));
+        button.append(member(person, people));
         button.onclick = () => selectPerson(person);
         list.append(button);
       }

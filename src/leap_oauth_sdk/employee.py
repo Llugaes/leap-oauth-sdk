@@ -46,6 +46,12 @@ class User:
     display_name: str | None = None
     email: str | None = None
     avatar: str | None = None
+    department_path: tuple[str, ...] = field(default=(), kw_only=True, compare=False)
+
+    @property
+    def label(self) -> str:
+        """Primary display text. The exact account is only a last resort."""
+        return (self.display_name or "").strip() or (self.email or "").strip() or self.account
 
     def __post_init__(self) -> None:
         validate_key(self.authority)

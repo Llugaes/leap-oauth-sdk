@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-PyPI 正式版为 **`0.6.3`**。本源码包为 **`0.6.4.dev2` 本地候选**，需要 Python 3.12+。新增的 [AppAccess 和委托换票](#按应用选择鉴权来源) 使用同版示例。只用正式版时，请取 0.6.3 源码包中的示例。
+PyPI 正式版为 **`0.6.3`**。本源码包为 **`0.6.4.dev3` 本地候选**，需要 Python 3.12+。新增的 [AppAccess 和委托换票](#按应用选择鉴权来源) 使用同版示例。只用正式版时，请取 0.6.3 源码包中的示例。
 
 ## 先选要接入的功能
 
@@ -48,7 +48,7 @@ python -m pip install "leap-oauth-sdk==0.6.3"
 从部署环境的可信配置取得本组织的签发地址 `AUTH_ISSUER` 和飞书企业标识 `FEISHU_TENANT`。同一环境的应用可以共用这两个值。请在首次启动前固定它们，避免从待验证的令牌推断租户。替换下面的示例值，生产环境从密钥管理注入本业务独有的 `COOKIE_SECRET`，至少 32 字符，在重启和多副本之间保持一致。
 
 ```bash
-python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev2" fastapi uvicorn
+python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev3" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_CONTACT=owner@example.com
@@ -161,7 +161,34 @@ async def current_employee(token):
 
 `features` 在接受新清单前检查插件提供的方法。额外操作写入 `requires=(...)`。绑定对象留在应用，`.current()` 放在请求或任务内调用。长驻服务的中间件固定本次来源，下一次请求读取新版本。短命 CLI 传入 `short_lived=True`，沿用本机签名缓存。登录后的角色判断和授权操作仍由业务执行。
 
-**账号迁移。** SDK 使用 `User(authority, account)`。原生账号可为 `feishu:user_id:42`，另一个目录可以给出 `Exact.Name2`。仅升级 SDK 且继续使用原来源时，保留原授权数据。实际更换账号来源时，先导出完整、可信、带在职状态的两份目录，按业务中已有的账号检查匹配结果。
+### 当前用户和人员资料
+
+员工登录、目录候选和授权名单都使用 `User` 的 `authority` 与 `account`。例如登录只返回 `Case.Name2` 时，Provider 交付 `User("office", "Case.Name2")`。姓名、邮箱、头像和部门均可缺省。页面优先显示姓名和邮箱，两者都缺失时才显示账号。角色、在职状态和是否可撤销由对应接口单独给出。
+
+~~~python
+from leap_oauth_sdk import User, complete_profiles, user_profile
+
+async def me(request):
+    user = await login.current_user(request)
+    return {"name": user.display_name, "email": user.email, "label": user.label}
+
+async def members(accounts, directory):
+    users = [User(directory.authority, key) for key in accounts]
+    profiles = await complete_profiles(users, lookup=directory.lookup_many)
+    return [{"account": p.account, "name": p.display_name, "email": p.email} for p in profiles]
+~~~
+
+`Auth.current_user` 用本次请求中已验证的员工和同来源的可见目录补全资料。并发调用共享同一份结果。使用 `AppAccess.current_user` 时，提供 `current_user` 的网页插件和资源入口自动使用它。只实现 `require_user` 的网页插件继续返回登录资料。原来的 `require_user` 只负责认证，授权判断和定时任务无需查资料。
+
+已有目录候选可直接用 `user_profile(candidate)`，登录后还可调用 `await complete_profile(user, lookup=directory.lookup_many)`。读目录的函数绑定本次查看人的可见范围，接收关键字参数 `accounts`，返回 `LookupResult` 序列。批量查询按同一来源的精确账号去重，每批最多 100 人。姓名和邮箱齐全就跳过查询。部门为空时 `department_path` 为 `()`。异步展示查询共用两秒超时，插件应使用非阻塞 I/O 并设置网络超时，目录失败、同一账号重复、来源冲突或账号不匹配时保留已有资料。结果按原顺序返回，跨请求重新读取。
+
+保留旧会话的网页使用 `await access.site_profile(site, user)`。外部服务要求真实邮箱时可传 `require_active=True`，仅从在职目录记录补充资料，调用方仍须检查邮箱有效。`await access.site_owner_accounts(site)` 返回通过签名名单核对的账号集合和完整性标记，供已有服务端会话的成员页回显。
+
+搜索和展示资料仅供选择人员。新增权限时用原始账号重新调用 `resolve_for_grant`，对要求在职的业务传入 `require_active=True`，有绑定时核对 `expected_binding`。撤销按业务授权记录操作，已离职人员也应能移除。姓名、邮箱和部门缺省不改变现有角色。
+
+### 账号迁移
+
+SDK 使用 `User(authority, account)`。原生账号可为 `feishu:user_id:42`，另一个目录可以给出 `Exact.Name2`。仅升级 SDK 且继续使用原来源时，保留原授权数据。实际更换账号来源时，先导出完整、可信、带在职状态的两份目录，按业务中已有的账号检查匹配结果。
 
 ```python
 from leap_oauth_sdk.account_migration import plan_accounts
@@ -293,7 +320,7 @@ v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本�
   "revision": 1,
   "apps": ["reports"],
   "provider": "sakamoto",
-  "minimum_sdk_version": "0.6.4.dev2",
+  "minimum_sdk_version": "0.6.4.dev3",
   "effective_at": 1800000000,
   "expires_at": 1800604800
 }
@@ -331,8 +358,8 @@ application = auth.middleware(app)  # 交给 ASGI 服务器
 
 # 路由中的调用与 Provider 无关。
 async def current_user(request):
-    user = await auth.require_user(request)
-    return {"account": user.account, "display_name": user.display_name}
+    user = await auth.current_user(request)
+    return {"account": user.account, "display_name": user.display_name, "email": user.email}
 
 async def add_member(request, account, expected_version):
     actor = await auth.require_employee(request)
@@ -345,8 +372,8 @@ async def add_member(request, account, expected_version):
 - **Sakamoto**。上例使用浏览器 Bearer，每次请求通过 `BrowserSSO` 在线检查。纯员工 API 改传 `SakamotoProvider(verifier, authority=..., client_id=...)`，需要原生访问验票器，拒绝带浏览器会话的票。两个入口均只接受指定客户端的直接员工。服务凭证、委托访问和资格探测走各自的原有接口。
 - **浏览器 Cookie**。将上例的 `sso` 换成 `BrowserCookie(manager, "session", serialize)`，从顶层导入 `BrowserCookie`。`manager` 是原有 `CookieSessionManager`。应用提供的 `serialize(value, max_age) -> bytes` 返回完整的单个 Set-Cookie 值，沿用原 Cookie 名称、路径、域和安全属性。续期时中间件在响应头发出前追加该值，应用显式写回同名 Cookie 时以应用为准。登录、回调和退出继续调用已有接口。
 - **存量会话**。双向保留原格式可使用下文的 `CookieCodec`。只需单向迁入 SDK 格式时，继续使用 `legacy_loader`。成功验票后通过 `auth.current_cookie_session(request)` 读取本请求会话及 `extra` 中的 CSRF 等应用字段。
-- **部门展示**。搜索和批量回显中的 `candidate.departments` 按原顺序提供 `DirectoryDepartment(id, name)`。应用自行决定如何显示缺失名称。原 `candidate.department_path` 仍是过滤空值、去掉首尾空白后的名称元组。
-- **Keystone**。从顶层导入 `KeystoneProvider`，受信网关后的登录类应用可改用 `Auth(KeystoneProvider(authority="company", app_id="reports"))`，网关需覆盖外来身份头且后端只允许网关访问。当前适配器提供本次请求的员工身份，缺少服务端目录和平台 Owner 证明。要求目录能力的应用会在 `directory.require(...)` 处明确失败。
+- **部门展示**。搜索和批量回显中的 `candidate.departments` 按原顺序提供 `DirectoryDepartment(id, name)`。页面默认只展示姓名和邮箱，部门缺省时隐藏。原 `candidate.department_path` 仍是过滤空值、去掉首尾空白后的名称元组。
+- **Keystone**。从顶层导入 `KeystoneProvider`，受信网关后的登录类应用可改用 `Auth(KeystoneProvider(authority="company", app_id="reports"))`，网关需覆盖外来身份头且后端只允许网关访问。若具备同来源且按查看人过滤的目录，可将其作为 `directory=` 参数传入。网关身份头本身只负责员工身份。需要搜人和授权复核的应用在启动时通过 `auth.directory.require(...)` 核对能力。
 - **账号和证明**。`User` 只保存资料。`(user.authority, user.account)` 是定位业务授权的精确键。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
 - **写入**。在同一请求中先完成异步认证，同步处理器可以调用 `auth.current_actor(request)`。`members.add` 由业务实现，在本次操作中使用刚复核的目标。每次新授权都要重新解析目标。锁内写前调用 `actor.require_current()`，重读业务权限并检查版本。`actor.has_platform_owner()` 只反映已验证的平台证明。认证必须在发响应头前完成。请求结束、检测到断连或票据过期后，证明失效。Cookie 入口取已校验访问票和登录会话中较早的到期时间。后台任务要独立授权。
 
@@ -424,7 +451,7 @@ async def current_employee(request):
 从同版源码包取出 `examples/resource_servers.py` 和 `examples/obo_call.py`。每个示例代表一个独立服务，分别使用未登记的 HTTPS 域名。应用名 `reports` 与签名配置对应。三个入口都在原业务路径验收。
 
 ~~~bash
-python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev2" fastapi uvicorn "mcp>=1.26,<2"
+python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev3" fastapi uvicorn "mcp>=1.26,<2"
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="Example Reports"
 export APP_CONTACT=owner@example.com

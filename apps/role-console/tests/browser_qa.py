@@ -79,6 +79,8 @@ def service(tmp_path, monkeypatch, request):
             ("su.qiao", "苏乔"),
         ]:
             person = dict(auth.profile(uid), name=name)
+            if uid == "nan.lin2":
+                person.pop("department_path")
             issuer.people[person["person_key"]] = person
         issuer.claims["person"] = {
             "name": "李文清",
@@ -202,6 +204,8 @@ def test_browser_permissions(service, width, tmp_path):
         find("#query").clear()
         find("#query").fill("林楠")
         expect(find("#results button")).to_have_count(2)
+        expect(find("#results")).not_to_contain_text("Engineering")
+        expect(find("#results")).not_to_contain_text("feishu:user_id:")
         screenshot("search")
         page.keyboard.press("Tab")
         page.keyboard.press("Enter")
@@ -227,6 +231,8 @@ def test_browser_permissions(service, width, tmp_path):
         find("#filter").fill("")
         expect(find("tbody tr")).to_have_count(3)
         expect(find("#status")).to_contain_text("已发布")
+        expect(find("#table")).not_to_contain_text("feishu:user_id:")
+        expect(find("#table")).not_to_contain_text("Engineering")
         screenshot("central")
         add("林楠", "lin.nan@")
         for email in ("he.shu@", "su.qiao@", "nan.lin2@"):

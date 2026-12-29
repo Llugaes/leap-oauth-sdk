@@ -144,7 +144,11 @@ def test_web_example_login_online_session_and_logout(
         assert CookieCipher(SECRET).decrypt(old_cookie)["at"] == token
 
         ok = client.get("/me")
-        assert ok.json() == {"account": ACCOUNT, "name": "User One"}
+        assert ok.json() == {
+            "account": ACCOUNT,
+            "name": "User One",
+            "email": "user@example.com",
+        }
         assert ok.headers["cache-control"] == "no-store"
         assert session.call_count == 1
         session.respond(status_code=503)
@@ -221,7 +225,11 @@ def test_legacy_cookie_refreshes_without_relogin(
         assert unavailable.status_code == 503 and "set-cookie" not in unavailable.headers
         assert client.cookies[SESSION] == old
         exchange.respond(json=refreshed)
-        assert client.get("/me").json() == {"account": ACCOUNT, "name": "User One"}
+        assert client.get("/me").json() == {
+            "account": ACCOUNT,
+            "name": "User One",
+            "email": "user@example.com",
+        }
         form = parse_qs(exchange.calls.last.request.content.decode("ascii"))
         assert form == {
             "grant_type": ["refresh_token"],

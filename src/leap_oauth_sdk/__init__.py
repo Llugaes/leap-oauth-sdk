@@ -56,6 +56,7 @@ from .principals import (
     PrincipalSelectionError,
     PrincipalStatus,
 )
+from .profiles import complete_profile, complete_profiles, user_profile
 from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider, StoredBrowser
 from .public_config import PublicConfig
 from .resource import (
@@ -81,7 +82,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.4.dev2"
+__version__ = "0.6.4.dev3"
 
 
 def static_dir() -> Path:
@@ -174,10 +175,13 @@ __all__ = [
     "__version__",
     "audit_fields",
     "classify_response",
+    "complete_profile",
+    "complete_profiles",
     "delegated_token",
     "for_app",
     "require_proof",
     "role_key",
     "static_dir",
+    "user_profile",
     "version_conflict",
 ]

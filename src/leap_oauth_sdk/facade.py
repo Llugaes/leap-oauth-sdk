@@ -10,11 +10,12 @@ from collections.abc import Callable, Collection, Generator, Mapping, MutableMap
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from ._bearer import header_matches, selected_headers
 from .cookie_session import CookieRecoveryRequired, CookieSession
-from .directory import GrantTarget, LookupResult, SearchPage
+from .directory import GrantTarget, LookupResult, SearchPage, validate_lookup_rows
 from .employee import EmployeeProvider, Request, User, VerifiedEmployee, validate_setting
 from .errors import (
     ConfigurationError,
@@ -25,6 +26,7 @@ from .errors import (
     Retryable,
 )
 from .keystone.middleware import ASGIApp
+from .profiles import complete_profile
 from .runtime import AppRuntime, for_app
 
 if TYPE_CHECKING:
@@ -122,6 +124,8 @@ class _Scope:
     request_id: object = field(default_factory=object)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     actor: EmployeeActor | None = None
+    profile: User | None = field(default=None, repr=False)
+    profile_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     resource: VerifiedResource | None = None
     resource_digest: bytes | None = field(default=None, repr=False)
     employee_digest: bytes | None = field(default=None, repr=False)
@@ -181,6 +185,7 @@ class _Scope:
         self.scope = {}
         self.set_cookie = None
         self.actor = None
+        self.profile = None
         self.resource = None
         self.resource_digest = None
         self.employee_digest = None
@@ -342,6 +347,19 @@ class Auth:
                     self._admit(state, proof)
             return self.current_actor(request).user
 
+    async def current_user(self, request: Request) -> User:
+        """Authenticate, then fill this viewer's own profile once per request."""
+        actor = await self.require_employee(request)
+        state = self._state(request)
+        async with state.profile_lock:
+            actor.require_current()
+            if state.profile is None:
+                lookup = partial(self.directory.lookup_many, request)
+                profile = await complete_profile(actor.user, lookup=lookup)
+                actor.require_current()
+                state.profile = profile
+            return state.profile
+
     async def require_employee(self, request: Request) -> EmployeeActor:
         """Return the live employee proof, rejecting delegated and machine identities."""
         await self.require_user(request)
@@ -398,6 +416,9 @@ class ApplicationAuth:
     async def require_employee(self, request: Request) -> EmployeeActor:
         return await self._select().require_employee(request)
 
+    async def current_user(self, request: Request) -> User:
+        return await self._select().current_user(request)
+
     async def require_user(self, request: Request) -> User:
         return (await self.require_employee(request)).user
 
@@ -437,6 +458,8 @@ class Directory:
         actor, reader = self._reader(request, "search")
         page = await reader.search(query=query, limit=limit)
         actor.require_current()
+        if any(item.user.authority != actor.user.authority for item in page.items):
+            raise InvalidResponse("directory_authority_mismatch", "Unexpected directory authority")
         return page
 
     async def lookup_many(
@@ -445,6 +468,12 @@ class Directory:
         actor, reader = self._reader(request, "lookup_many")
         rows = await reader.lookup_many(accounts=accounts)
         actor.require_current()
+        validate_lookup_rows(rows)
+        for row in rows:
+            if row.candidate is not None and row.candidate.user.authority != actor.user.authority:
+                raise InvalidResponse(
+                    "directory_authority_mismatch", "Unexpected directory authority"
+                )
         return rows
 
     async def resolve_for_grant(

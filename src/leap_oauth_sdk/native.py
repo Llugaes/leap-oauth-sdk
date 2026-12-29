@@ -740,7 +740,7 @@ def _profile(value: Any) -> DirectoryPerson:
     if not isinstance(value, dict):
         raise _directory_invalid()
     data = cast(dict[str, Any], value)
-    if frozenset(data) != expected:
+    if frozenset(data) | {"department_path"} != expected:
         raise _directory_invalid()
     try:
         user_id = parse_person_key(data.get("person_key"))
@@ -757,6 +757,8 @@ def _profile(value: Any) -> DirectoryPerson:
         )
         avatar_url = _nullable_text(data.get("avatar_url"), "avatar_url")
         path = data.get("department_path")
+        if path is None:
+            path = []
         if not isinstance(path, list):
             raise _directory_invalid()
         departments: list[DirectoryDepartment] = []
