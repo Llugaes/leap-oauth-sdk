@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-PyPI 正式版为 **`0.6.3`**。本源码包为 **`0.6.4.dev3` 本地候选**，需要 Python 3.12+。新增的 [AppAccess 和委托换票](#按应用选择鉴权来源) 使用同版示例。只用正式版时，请取 0.6.3 源码包中的示例。
+**`leap-oauth-sdk 0.6.4`** 需要 Python 3.12+。新业务可用 [AppAccess](#按应用选择鉴权来源)，已接入的服务可用 [AppAccess.existing](#存量业务接入) 继续使用原有会话和授权。
 
 ## 先选要接入的功能
 
@@ -30,12 +30,12 @@ PyPI 正式版为 **`0.6.3`**。本源码包为 **`0.6.4.dev3` 本地候选**，
 从 PyPI 安装指定版本。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.3"
+python -m pip install "leap-oauth-sdk==0.6.4"
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
-候选示例请从同一批制品中取出 wheel 和解压后的源码包。下文安装命令假设 wheel 在当前目录，示例从源码包的 `examples/` 取出并在当前目录运行。
+示例随源码包发布。运行 `python -m pip download --no-deps --no-binary leap-oauth-sdk "leap-oauth-sdk==0.6.4"`，解压 `leap_oauth_sdk-0.6.4.tar.gz`，进入 `examples/` 目录后按下文启动。
 
 ## 新业务接入网页登录
 
@@ -48,7 +48,7 @@ python -m pip install "leap-oauth-sdk==0.6.3"
 从部署环境的可信配置取得本组织的签发地址 `AUTH_ISSUER` 和飞书企业标识 `FEISHU_TENANT`。同一环境的应用可以共用这两个值。请在首次启动前固定它们，避免从待验证的令牌推断租户。替换下面的示例值，生产环境从密钥管理注入本业务独有的 `COOKIE_SECRET`，至少 32 字符，在重启和多副本之间保持一致。
 
 ```bash
-python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev3" fastapi uvicorn
+python -m pip install "leap-oauth-sdk==0.6.4" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_CONTACT=owner@example.com
@@ -96,7 +96,7 @@ curl --fail --get "$AUTH_ISSUER/api/identity/resources/metadata" \
 
 ### 4. 给业务接口加权限
 
-候选示例自带 `/orders`。先让 `APP_READERS` 留空，已登录的员工访问会得到 403。把 `/me` 返回的完整账号（例如 `feishu:user_id:u123`）加入 `APP_READERS` 并重启服务，保持原密钥，再用同一浏览器访问应得到 200。多个值用英文逗号分隔。路由只做业务判断。
+网页示例自带 `/orders`。先让 `APP_READERS` 留空，已登录的员工访问会得到 403。把 `/me` 返回的完整账号（例如 `feishu:user_id:u123`）加入 `APP_READERS` 并重启服务，保持原密钥，再用同一浏览器访问应得到 200。多个值用英文逗号分隔。路由只做业务判断。
 
 ```python
 from leap_oauth_sdk import AppAccess, Forbidden, OAuthSDKError
@@ -122,7 +122,7 @@ app = login.middleware(api)
 
 ## 按应用选择鉴权来源
 
-候选入口按应用名选择本机 Provider。默认来源是 Sakamoto。首次引入时由业务确定受保护的路径与本地权限，部署方提供可信配置。SDK 负责发现文档、登录与回调、续期和退出、请求验票、委托换票与来源校验。已有 `WebAuth`、`Auth(provider)`、`Resource` 及自定义协议仍可独立使用。直接构造固定验证器的业务需要先迁到动态入口。
+`AppAccess` 按应用名选择本机 Provider。默认来源是 Sakamoto。首次引入时由业务确定受保护的路径与本地权限，部署方提供可信配置。SDK 负责发现文档、登录与回调、续期和退出、请求验票、委托换票与来源校验。已有 `WebAuth`、`Auth(provider)`、`Resource` 及自定义协议仍可独立使用。直接构造固定验证器的业务需要先迁到动态入口。
 
 | 业务调用 | 本地 Provider 操作 | 操作返回值 |
 | --- | --- | --- |
@@ -320,7 +320,7 @@ v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本�
   "revision": 1,
   "apps": ["reports"],
   "provider": "sakamoto",
-  "minimum_sdk_version": "0.6.4.dev3",
+  "minimum_sdk_version": "0.6.4",
   "effective_at": 1800000000,
   "expires_at": 1800604800
 }
@@ -451,7 +451,7 @@ async def current_employee(request):
 从同版源码包取出 `examples/resource_servers.py` 和 `examples/obo_call.py`。每个示例代表一个独立服务，分别使用未登记的 HTTPS 域名。应用名 `reports` 与签名配置对应。三个入口都在原业务路径验收。
 
 ~~~bash
-python -m pip install --find-links . "leap-oauth-sdk==0.6.4.dev3" fastapi uvicorn "mcp>=1.26,<2"
+python -m pip install "leap-oauth-sdk==0.6.4" fastapi uvicorn "mcp>=1.26,<2"
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="Example Reports"
 export APP_CONTACT=owner@example.com
@@ -461,7 +461,7 @@ export APP_READERS='feishu:user_id:ExampleReader'
 python -m uvicorn resource_servers:create_api --factory --host 127.0.0.1 --port 8000 --no-access-log
 ~~~
 
-FastAPI、Uvicorn 和 MCP 只用于示例。纯 HTTP 示例可省去 `mcp`。从仓库或源码包根目录运行时，模块名改为 `examples.resource_servers`。用已有 HTTPS 入口保留公开 Host 和请求原始路径。使用单个候选入口时默认 Provider 已提供声明与发现文档。业务只需选择入口并授权。
+FastAPI、Uvicorn 和 MCP 只用于示例。纯 HTTP 示例可省去 `mcp`。从仓库或源码包根目录运行时，模块名改为 `examples.resource_servers`。用已有 HTTPS 入口保留公开 Host 和请求原始路径。使用单个 `AppAccess` 入口时默认 Provider 已提供声明与发现文档。业务只需选择入口并授权。
 
 ~~~python
 from leap_oauth_sdk import AppAccess, delegated_token

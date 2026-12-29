@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。当前正式版为 Python `leap-oauth-sdk 0.6.3`。本目录的 `0.6.4.dev3` 候选演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。Python `leap-oauth-sdk 0.6.4` 的 `AppAccess` 和 Provider 演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
 
 ## 只接网页登录
 
@@ -21,7 +21,7 @@
 
 | 文件/对象 | 应复用的规则 |
 | --- | --- |
-| [app_access.py](../src/leap_oauth_sdk/app_access.py) 与 [sakamoto_access.py](../src/leap_oauth_sdk/sakamoto_access.py) | 候选业务入口、请求期固定来源与默认资源适配 |
+| [app_access.py](../src/leap_oauth_sdk/app_access.py) 与 [sakamoto_access.py](../src/leap_oauth_sdk/sakamoto_access.py) | 通用业务入口、请求期固定来源与默认资源适配 |
 | [web_login.py](../src/leap_oauth_sdk/web_login.py) 与 [obo.py](../src/leap_oauth_sdk/obo.py) | 默认网页的回调和 Cookie 绑定、委托调用两端的来源核对 |
 | [native.py](../src/leap_oauth_sdk/native.py) 的 NativeAccessTokenVerifier | 原生必填字段、企业/用途/来源、sub/person、actor 和寿命检查 |
 | [tokens.py](../src/leap_oauth_sdk/tokens.py) 与 JWKS 调用链 | 注册声明、受信选钥、缓存/受控轮换、失败分类 |
