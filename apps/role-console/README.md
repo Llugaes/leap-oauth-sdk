@@ -19,7 +19,7 @@
 docker build -f apps/role-console/Dockerfile -t leap-roles:local .
 ```
 
-1. 分配独立 HTTPS 站点，例如 `https://roles.example.com`。在身份服务登记第一方浏览器客户端、回调 `https://roles.example.com/auth/callback`、资源地址和独立的目录只读凭据。反代到环回端口，保留 Host 和 Origin。回调访问日志要省略查询参数。
+1. 分配独立 HTTPS 站点，例如 `https://roles.example.com`。按[网页接入指南](../../README.md#新业务接入网页登录)在反向代理的 `/.well-known/sakamoto-client.json` 路径直接托管公开声明。填入在职负责人邮箱，回调使用 `https://roles.example.com/auth/callback`，`resources` 填 `[]`。其余请求反代到环回端口，保留 Host 和 Origin。搜人另需部署方提供目录只读凭据。回调访问日志要省略查询参数。
 2. 准备 `/etc/leap-roles`，仅授予服务读取权限。角色签名密钥使用无口令 PKCS#8 Ed25519 PEM，公钥使用 32 字节原值的十六进制。接管既有信任时复用已钉住的角色公钥，私钥由服务器密钥托管挂载。身份源配置的签名密钥单独保管。Cookie 密钥用独立高熵随机值，跨重启持久保存。两个文本凭据文件均为单行。
 3. 准备服务可写的 `/srv/leap-roles/state` 和 `/srv/leap-roles/feed`。state 权限 0700，含人员资料、历史、签名原文和待发布记录。静态站点只读挂载 feed，只暴露配置好的精确文件路径。角色摘要能被猜测，读取范围限业务客户端。
 4. 在 `/etc/leap-roles/access.json` 的可选 `operators` 数组填写精确账号摘要。旧 `applications` 用于显示历史记录的名称，`managers` 只做格式校验。修改准入后重启服务。
@@ -43,12 +43,13 @@ ROLE_CONSOLE_COOKIE_SECRET_FILE=/config/cookie
 ROLE_CONSOLE_DIRECTORY_TOKEN_FILE=/config/directory
 ROLE_CONSOLE_AUTH_ISSUER=https://auth.example.com
 ROLE_CONSOLE_AUTH_TENANT=<飞书租户>
-ROLE_CONSOLE_AUTH_CLIENT_ID=https://roles.example.com/auth/callback
-ROLE_CONSOLE_AUTH_RESOURCE=https://roles.example.com/
-ROLE_CONSOLE_AUTH_AUDIENCE=<已登记受众>
+ROLE_CONSOLE_AUTH_CLIENT_ID=https://roles.example.com/.well-known/sakamoto-client.json
+ROLE_CONSOLE_AUTH_RESOURCE=https://roles.example.com/.well-known/sakamoto-client.json
+ROLE_CONSOLE_AUTH_AUDIENCE=https://roles.example.com/.well-known/sakamoto-client.json
 ROLE_LEGACY_ENABLED=true
 ```
 
+- 首次启动前固定可信签发地址和飞书租户。使用新域名从本站 `/auth/login` 发起首次授权，Sakamoto 自动登记。完成回调后再核对元数据、管理资格和目录访问。验收时手工提交次数应为零。已有部署继续沿用原 client、resource、audience、回调和 Cookie 密钥。
 - 可选的 `ROLE_CONSOLE_AUTH_JWKS_URL` 和 `ROLE_CONSOLE_AUTH_API_BASE_URL` 要求使用 HTTPS。已有 v1 镜像时，填写 `ROLE_MIRROR_URL=https://replica.example.com/config/roles.jws`。镜像须支持按前一版摘要比较写入及发布证明，响应为 `application/jose` 和 `Cache-Control: no-store`。
 - 只有确认该签发方的所有旧版 `StoredSite` 消费者都绑定同一租户，才填写 `ROLE_CONSOLE_SINGLE_TENANT_STORED_SITE=https://auth.example.com/feishu/<飞书租户>`。值必须精确匹配登录来源。启用后，同一次目录核验产生租户来源和原始 issuer 两个账号摘要，一起授予和撤回，页面显示一人。跨租户场景应先迁移旧消费者。历史摘要无法反推员工资料，遇到已存在的关联冲突会拒绝合并。
 
