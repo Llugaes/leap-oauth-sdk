@@ -9,13 +9,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from ._bearer import validate_token
-from .browser import BrowserSession
+from .browser import BrowserSession, BrowserSSO
 from .config import split_endpoint
 from .directory import Candidate, LookupResult, SearchPage
 from .employee import User, validate_key
-from .errors import Forbidden, InvalidResponse, ReauthRequired
+from .errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
 from .runtime import for_app
-from .web_entry import BrowserCredentials, DirectoryCandidate
+from .web_entry import BrowserCredentials, DirectoryCandidate, sakamoto_refresh_credential
 
 RESOURCE_OPERATION = "resource.verify"
 RESOURCE_ISSUER_OPERATION = "resource.issuer"
@@ -178,19 +178,51 @@ class ResourceAuth:
         self, *, query: str | None = None, accounts: tuple[str, ...] = (), limit: int = 20
     ) -> tuple[DirectoryAccount, ...] | None:
         """Use the directory contract from a synchronous request worker."""
-        pending = self._directory_operation(query, accounts, limit)
-        if pending is None:
-            return None
-        return asyncio.run(self._directory_result(pending, query, accounts, limit))
+        with self.runtime.pin():
+            pending = self._directory_operation(query, accounts, limit)
+            if pending is None:
+                return None
+            return asyncio.run(self._directory_result(pending, query, accounts, limit))
 
     async def directory_async(
         self, *, query: str | None = None, accounts: tuple[str, ...] = (), limit: int = 20
     ) -> tuple[DirectoryAccount, ...] | None:
         """Use the directory contract on the request's existing event loop."""
-        pending = self._directory_operation(query, accounts, limit)
-        if pending is None:
-            return None
-        return await self._directory_result(pending, query, accounts, limit)
+        with self.runtime.pin():
+            pending = self._directory_operation(query, accounts, limit)
+            if pending is None:
+                return None
+            return await self._directory_result(pending, query, accounts, limit)
+
+    async def directory_resolve(
+        self, key: str, *, by_account: bool, authority: str
+    ) -> DirectoryAccount:
+        """Resolve the selected Provider's account or locator for a list or grant UI."""
+        with self.runtime.pin() as selection:
+            provider = selection.provider
+            resolve = provider.operations.get("directory.resolve") if provider is not None else None
+            if resolve is None:
+                raise Retryable(
+                    "directory_resolver_unavailable", "Directory resolver is unavailable"
+                )
+            pending = resolve(validate_key(key), by_account)
+            if not isinstance(pending, Awaitable):
+                raise InvalidResponse("directory_response_invalid", "Expected directory operation")
+            result = await cast(Awaitable[object], pending)
+            if (
+                not isinstance(result, DirectoryCandidate)
+                or not isinstance(cast(object, result.user), User)
+                or result.user.authority != authority
+                or (result.user.account if by_account else result.locator) != key
+            ):
+                raise InvalidResponse("directory_response_invalid", "Unexpected directory account")
+            self.runtime.require_unscoped_account(result.user.account)
+            try:
+                return DirectoryAccount(result.user, result.status == "active", result.binding)
+            except ValueError as exc:
+                raise InvalidResponse(
+                    "directory_response_invalid", "Invalid directory account"
+                ) from exc
 
     def _directory_operation(
         self, query: str | None, accounts: tuple[str, ...], limit: int
@@ -211,9 +243,8 @@ class ResourceAuth:
             raise InvalidResponse("directory_response_invalid", "Expected directory operation")
         return cast(Awaitable[object], pending)
 
-    @staticmethod
     async def _directory_result(
-        pending: Awaitable[object], query: str | None, accounts: tuple[str, ...], limit: int
+        self, pending: Awaitable[object], query: str | None, accounts: tuple[str, ...], limit: int
     ) -> tuple[DirectoryAccount, ...]:
         result = await pending
         rows: Sequence[Candidate]
@@ -238,6 +269,7 @@ class ResourceAuth:
                 or row.user.account in seen
             ):
                 raise InvalidResponse("directory_response_invalid", "Unexpected directory account")
+            self.runtime.require_unscoped_account(row.user.account)
             seen.add(row.user.account)
             try:
                 verified.append(
@@ -261,26 +293,27 @@ class ResourceAuth:
         audience: str,
         allow_probe: bool = False,
     ) -> ResourceCredential | T:
-        selection = self.runtime.snapshot()
-        if selection.provider is None:
-            return default(token)
-        try:
-            validate_token(token)
-        except ValueError as exc:
-            raise ReauthRequired(
-                "resource_bearer_required", "Expected a bearer credential"
-            ) from exc
+        with self.runtime.pin() as selection:
+            if selection.provider is None:
+                return default(token)
+            try:
+                validate_token(token)
+            except ValueError as exc:
+                raise ReauthRequired(
+                    "resource_bearer_required", "Expected a bearer credential"
+                ) from exc
 
-        def sakamoto(value: str, *, audience: str, allow_probe: bool) -> ResourceCredential | T:
-            return default(value)
+            def sakamoto(value: str, *, audience: str, allow_probe: bool) -> ResourceCredential | T:
+                return default(value)
 
-        result = selection.call(
-            RESOURCE_OPERATION, sakamoto, token, audience=audience, allow_probe=allow_probe
-        )
-        if not isinstance(result, ResourceCredential):
-            raise InvalidResponse("resource_proof_invalid", "Expected resource verification")
-        result.require_current(audience=audience, allow_probe=allow_probe)
-        return result
+            result = selection.call(
+                RESOURCE_OPERATION, sakamoto, token, audience=audience, allow_probe=allow_probe
+            )
+            if not isinstance(result, ResourceCredential):
+                raise InvalidResponse("resource_proof_invalid", "Expected resource verification")
+            result.require_current(audience=audience, allow_probe=allow_probe)
+            self.runtime.require_unscoped_account(result.user.account)
+            return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +392,10 @@ async def resource_device[T](
     if selection.provider is None:
         return await default(action, payload)
 
-    pending = cast(object, selection.call("device.request", default, action, payload))
+    handler = selection.provider.operations.get("device.request")
+    if handler is None:
+        raise Retryable("device_login_unavailable", "Device login is unavailable")
+    pending = handler(action, payload)
     if not isinstance(pending, Awaitable):
         raise InvalidResponse("device_response_invalid", "Expected device operation")
     result = await cast(Awaitable[object], pending)
@@ -378,6 +414,63 @@ class ResourceBrowserAuth:
 
     def __init__(self, resource: ResourceAuth) -> None:
         self._runtime = resource.runtime
+
+    def config_from(self, source: Callable[[], BrowserSSO | None]) -> dict[str, Any]:
+        """Read the current provider's browser config without opening the fallback eagerly."""
+
+        def built_in() -> dict[str, Any]:
+            browser = source()
+            return browser.browser_config() if browser is not None else {"enabled": False}
+
+        return self.config(built_in)
+
+    async def issue_from(
+        self,
+        source: Callable[[], BrowserSSO | None],
+        *,
+        grant: BrowserGrant,
+        credential: str,
+        verifier: str | None,
+        audience: str,
+        client_id: str,
+        check_session: bool = False,
+    ) -> BrowserSession | BrowserCredentials:
+        """Issue bearer-mode credentials for an existing browser route."""
+
+        async def built_in() -> BrowserSession:
+            if check_session and grant == "refresh_token":
+                require_root_refresh(credential)
+            browser = _browser_source(source)
+            if grant == "authorization_code":
+                if verifier is None:
+                    raise ReauthRequired("browser_verifier_missing", "Expected a PKCE verifier")
+                result = await browser.exchange_code_async(credential, verifier)
+            else:
+                result = await browser.refresh_async(credential)
+            if check_session:
+                if "act" in result.context.raw_claims:
+                    raise Forbidden(
+                        "migration_browser_profile_rejected", "browser actor not allowed"
+                    )
+                await browser.check_session_async(result.access_token, verified=result.context)
+            return result
+
+        return await self.session(
+            built_in,
+            grant=grant,
+            credential=credential,
+            verifier=verifier,
+            audience=audience,
+            client_id=client_id,
+        )
+
+    async def logout_from(
+        self, source: Callable[[], BrowserSSO | None], token: str, scope: LogoutScope
+    ) -> None:
+        async def built_in(token: str, scope: LogoutScope) -> None:
+            await _browser_source(source).logout_async(token, scope=scope)
+
+        await self.logout(built_in, token, scope)
 
     def config(self, default: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         fallback: list[dict[str, Any]] = []
@@ -424,26 +517,30 @@ class ResourceBrowserAuth:
             fallback.append(result)
             return result
 
-        session = await (
-            self._runtime.call(
-                "web.callback",
-                sakamoto,
-                credential,
-                verifier,
-                audience=audience,
-                client_id=client_id,
+        with self._runtime.pin():
+            session = await (
+                self._runtime.call(
+                    "web.callback",
+                    sakamoto,
+                    credential,
+                    verifier,
+                    audience=audience,
+                    client_id=client_id,
+                )
+                if grant == "authorization_code"
+                else self._runtime.call("web.refresh", sakamoto, credential)
             )
-            if grant == "authorization_code"
-            else self._runtime.call("web.refresh", sakamoto, credential)
-        )
-        if fallback and session is fallback[0]:
+            if fallback and session is fallback[0]:
+                return session
+            if not isinstance(session, BrowserCredentials):
+                raise InvalidResponse("browser_session_invalid", "Expected browser verification")
+            session.require_live()
+            self._runtime.require_unscoped_account(session.user.account)
+            if session.audience != audience or session.client_id != client_id:
+                raise ReauthRequired(
+                    "browser_identity_contract_mismatch", "Wrong resource or client"
+                )
             return session
-        if not isinstance(session, BrowserCredentials):
-            raise InvalidResponse("browser_session_invalid", "Expected browser verification")
-        session.require_live()
-        if session.audience != audience or session.client_id != client_id:
-            raise ReauthRequired("browser_identity_contract_mismatch", "Wrong resource or client")
-        return session
 
     async def logout(
         self,
@@ -452,3 +549,34 @@ class ResourceBrowserAuth:
         scope: LogoutScope,
     ) -> None:
         await self._runtime.call("web.logout", default, token, scope)
+
+
+class InvalidRootRefresh(ValueError):
+    """A legacy browser route received a credential outside its root-session format."""
+
+
+def require_root_refresh(credential: str) -> None:
+    if not sakamoto_refresh_credential(credential):
+        raise InvalidRootRefresh
+
+
+def _browser_source(source: Callable[[], BrowserSSO | None]) -> BrowserSSO:
+    browser = source()
+    if browser is None:
+        raise ConfigurationError("Browser SSO is not configured")
+    return browser
+
+
+def browser_account(session: BrowserSession | BrowserCredentials) -> str:
+    return session.subject_id if isinstance(session, BrowserSession) else session.user.account
+
+
+def legacy_browser_payload(
+    session: BrowserSession | BrowserCredentials, *, client_id: str
+) -> dict[str, Any]:
+    """Keep older bearer clients' token and root-session fields during migration."""
+    return {
+        **session.to_browser_payload(),
+        "token": session.access_token,
+        "root_session": {"client_id": client_id, "refresh_token": session.refresh_token},
+    }

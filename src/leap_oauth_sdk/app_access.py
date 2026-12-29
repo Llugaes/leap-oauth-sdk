@@ -10,13 +10,14 @@ from urllib.parse import urlsplit
 
 from .employee import Request, User, check_permission
 from .errors import ConfigurationError, Forbidden, OAuthSDKError
+from .existing import ExistingAccess
 from .facade import Auth, EmployeeActor
 from .keystone.middleware import ASGIApp
 from .mcp import MCPBinding
 from .resource import DelegatedActor, Resource
 from .resource_declaration import https_url, metadata_path, serve_documents
 from .runtime import AppRuntime, Binding, Dispatch, for_app
-from .shared import role_key
+from .shared import SharedTrust, role_key
 
 
 @runtime_checkable
@@ -90,6 +91,20 @@ class AppAccess:
         self._kind = kind
         self._target = target
         self._binding = MCPBinding[EmployeeActor]() if kind == "mcp" else None
+
+    @staticmethod
+    def existing(
+        app_id: str,
+        *,
+        features: tuple[str, ...],
+        trust: SharedTrust | None = None,
+        requires: tuple[str, ...] = (),
+        short_lived: bool = False,
+    ) -> ExistingAccess:
+        """Use existing login paths, session stores and service-specific policies."""
+        return ExistingAccess(
+            app_id, trust=trust, features=features, requires=requires, short_lived=short_lived
+        )
 
     @classmethod
     def web(cls, app_id: str, *, origin: str) -> AppAccess:

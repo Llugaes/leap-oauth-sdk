@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.6.4.dev2（本地候选）
+
+- 新增 `AppAccess.existing`，覆盖 Cookie、服务端会话、Bearer、资源服务、设备和委托客户端。业务继续使用原回调路径、会话密钥及本地授权。
+- 允许独立指定公共配置和中央 Owner 名单目录。显式配置登录来源时继续刷新名单，插件目录按签名版本精确校验账号。
+- 增加 `account_migration.plan_accounts`，离线核对原账号和目标目录账号。
+
 ## 0.6.4.dev1（本地候选）
 
 - 新增 `AppAccess.web/api/mcp/obo` 和 `delegated_token`。默认 Provider 提供发现、自动登记、网页登录、本人验票和委托换票校验。业务示例按本地名单授权。

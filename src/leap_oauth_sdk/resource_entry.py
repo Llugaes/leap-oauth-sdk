@@ -1,18 +1,22 @@
 """Bind a provider-dispatched resource verification to the existing HTTP proof."""
 
+from __future__ import annotations
+
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
 from .employee import Request, VerifiedEmployee
 from .errors import ReauthRequired
+from .native import NativeAccessTokenVerifier, NativeIdentity
 from .providers import bearer_token
 from .resource import (
     DelegatedActor,
     EntitlementProbe,
     Resource,
     ResourceProvider,
+    SakamotoResourceProvider,
     ServiceActor,
     VerifiedResource,
 )
@@ -105,3 +109,25 @@ class ResourceEntry(Resource):
         self, dispatch: ResourceAuth, default: ResourceProvider, *, audiences: Sequence[str]
     ) -> None:
         super().__init__(_Provider(dispatch, default, audiences=audiences))
+
+    @classmethod
+    def for_native(
+        cls,
+        dispatch: ResourceAuth,
+        *,
+        authority: str,
+        audiences: Sequence[str],
+        verify_material: Callable[[str, str], NativeAccessTokenVerifier],
+        check_session: Callable[[str, NativeIdentity], None] | None = None,
+    ) -> ResourceEntry:
+        """Keep original key rotation and session policy while the SDK selects the verifier."""
+        return cls(
+            dispatch,
+            SakamotoResourceProvider(
+                lambda token: verify_material(token, "access"),
+                authority=authority,
+                probe=lambda token: verify_material(token, "entitlement_probe"),
+                check_session=check_session,
+            ),
+            audiences=audiences,
+        )

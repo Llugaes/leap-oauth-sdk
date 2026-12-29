@@ -15,8 +15,11 @@ import jwt
 
 from ._client import Transport, send_transport
 from .device import PRINCIPAL_DEVICE_PATH, ROOT_REFRESH_PATHS, ROOT_REVOKE_PATHS, access_token
+from .employee import User
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .native import NativeIdentity
+from .runtime import AppRuntime
+from .shared import role_key
 from .web_entry import BrowserCredentials
 
 SAKAMOTO_CONTRACTS = frozenset({"principal_v1", "feishu_native_v2"})
@@ -252,6 +255,65 @@ class ClientIdentity:
             raise ReauthRequired("authentication_required", "root identity binding is invalid")
         if browser and (not self.browser_session_id or self.actor_present):
             raise Forbidden("human_browser_session_required", "human browser session required")
+
+
+def read_client_identity(
+    runtime: AppRuntime,
+    default: Callable[..., ClientIdentity],
+    token: str,
+    *,
+    audience: str,
+    require_browser: bool,
+) -> ClientIdentity:
+    """Dispatch verification and enforce the credential profile expected at this entry."""
+    with runtime.pin() as selected:
+        identity = selected.call(
+            "resource.verify",
+            default,
+            token,
+            audience=audience,
+            require_browser=require_browser,
+        )
+        if not isinstance(cast(object, identity), ClientIdentity):
+            raise InvalidResponse("response_invalid", "root identity proof is invalid")
+        identity.require(
+            audience=audience,
+            browser=require_browser,
+            default_selected=selected.provider is None,
+        )
+        runtime.require_unscoped_account(identity.subject_id)
+        return identity
+
+
+def client_owner_check(
+    runtime: AppRuntime,
+    identity: ClientIdentity,
+    *,
+    authority: str,
+    audience: str,
+) -> Callable[[], bool] | None:
+    """Create a live role check for a direct verified identity in the selected authority."""
+    if identity.root_contract != PORTABLE_CONTRACT or identity.actor_present:
+        return None
+    selection = runtime.snapshot()
+    if selection.provider is None:
+        return None
+    try:
+        digest = role_key(User(authority, identity.subject_id))
+    except ValueError:
+        return None
+
+    def check() -> bool:
+        with runtime.pin() as current:
+            if current.provider is not selection.provider:
+                return False
+            try:
+                identity.require(audience=audience, browser=False, default_selected=False)
+            except OAuthSDKError:
+                return False
+            return runtime.is_central_owner_key(digest)
+
+    return check
 
 
 def verify_portable_browser_session(

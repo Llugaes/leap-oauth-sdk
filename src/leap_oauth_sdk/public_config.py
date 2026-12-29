@@ -21,6 +21,7 @@ from .signed_config import Manifest
 
 _LOG = logging.getLogger(__name__)
 _LIMIT = 65536
+type _CacheRow = tuple[bytes | None, bytes, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,7 @@ class SignedFeed[T: _Document]:
     """Transport and high-water storage shared by expiring and durable feeds."""
 
     _prefix = b""
+    _slot = 1
     location: str
     public_key: bytes
     cache_dir: Path
@@ -114,6 +116,11 @@ class SignedFeed[T: _Document]:
         except (OSError, sqlite3.Error):
             raise Retryable("auth_config_storage", "Provider cache unavailable") from None
 
+    def _cached(self, db: sqlite3.Connection, app: str) -> _CacheRow | None:
+        return db.execute(
+            "SELECT previous, newest, checked FROM schedule WHERE id=?", (self._slot,)
+        ).fetchone()
+
     def _read(
         self,
         db: sqlite3.Connection,
@@ -126,10 +133,10 @@ class SignedFeed[T: _Document]:
             return self._verify(raw, app, now)
 
         now = int(time.time())
-        row = db.execute("SELECT checked, newest FROM schedule WHERE id=1").fetchone()
+        row = self._cached(db, app)
         data = None
         fresh = False
-        if row is not None and isinstance(row[0], int) and 0 <= now - row[0] < self.poll_seconds:
+        if row is not None and isinstance(row[2], int) and 0 <= now - row[2] < self.poll_seconds:
             expiry = verify(row[1], 0).expires_at
             fresh = expiry is None or now < expiry
         if not cache_only and (force or not fresh):
@@ -140,8 +147,7 @@ class SignedFeed[T: _Document]:
 
         # Re-read after IO under a writer lock. A slower poller must not undo a newer update.
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT previous, newest, checked FROM schedule WHERE id=1").fetchone()
-        before, latest, checked = row or (None, None, None)
+        before, latest, checked = self._cached(db, app) or (None, None, None)
         now = int(time.time())
         # Keep the signed revision floor even after expiry. active() enforces the time window.
         head = verify(latest, 0) if latest is not None else None
@@ -165,7 +171,10 @@ class SignedFeed[T: _Document]:
                 if head.expires_at is None and type(checked) is int and checked > now:
                     raise Retryable("auth_config_clock", "Role sync clock moved backwards")
                 checked = now
-                db.execute("INSERT OR REPLACE INTO schedule VALUES(1,?,?,?)", (before, latest, now))
+                db.execute(
+                    "INSERT OR REPLACE INTO schedule VALUES(?,?,?,?)",
+                    (self._slot, before, latest, now),
+                )
         if head is None or type(checked) is not int:
             raise Retryable("auth_config_unavailable", "Cannot load signed provider configuration")
         db.commit()
@@ -175,6 +184,26 @@ class SignedFeed[T: _Document]:
 @dataclass(frozen=True, slots=True)
 class PublicConfig(SignedFeed[Manifest]):
     """Read from a local absolute path or a fixed HTTPS object. No secrets in manifests."""
+
+    _slot = 2
+
+    def _cached(self, db: sqlite3.Connection, app: str) -> _CacheRow | None:
+        row = super(PublicConfig, self)._cached(db, app)
+        if row is not None or self._slot == 1:
+            return row
+
+        # Old SDKs used slot 1 for both shared and per-app documents. Read through
+        # to the verified floor until the first successful fetch in the new slot.
+        legacy = db.execute("SELECT previous, newest, checked FROM schedule WHERE id=1").fetchone()
+        if legacy is not None:
+            try:
+                self._verify(legacy[1], app, 0)
+            except ConfigurationError:
+                # Ignore a verified document for the other scope, never a damaged cache.
+                other = "shared" if self._slot == 2 else app
+                PublicConfig._verify(self, legacy[1], other, 0)
+                return None
+        return legacy
 
     @classmethod
     def from_env(cls) -> PublicConfig | None:

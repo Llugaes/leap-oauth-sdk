@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -10,17 +11,18 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import entry_points
 from types import MappingProxyType
 from typing import Any, cast
 from weakref import WeakKeyDictionary
 
-from .employee import User
-from .errors import ConfigurationError, InvalidResponse, Retryable
+from .employee import User, validate_key
+from .errors import ConfigurationError, Forbidden, InvalidResponse, Retryable
 from .keystone.middleware import ASGIApp
 from .native import (
     NATIVE_TOKEN_VERSION,
+    PERSON_KEY_PREFIX,
     DirectoryClient,
     NativeIdentity,
     parse_person_key,
@@ -126,6 +128,7 @@ class AppRuntime:
             raise ConfigurationError("Invalid authentication application name")
         self.app = app
         self._requirements: set[str] = set()
+        self._unscoped_grants = False
         self._providers: dict[str, Provider] = {}
         self._bound = ContextVar[_Pin | None](f"leap.auth.{app}", default=None)
         self._lock = threading.RLock()
@@ -136,6 +139,20 @@ class AppRuntime:
         self._pid = 0
         self._revision: int = 0
         self._loaded: Dispatch | None = None
+
+    def protect_unscoped_grants(self) -> None:
+        """Reserve pre-existing native keys in stores without an authority column."""
+        self._unscoped_grants = True
+
+    def require_unscoped_account(self, account: str) -> str:
+        """Reject a foreign principal before an existing flat ACL or allowlist is used."""
+        if (
+            self._unscoped_grants
+            and self.snapshot().provider is not None
+            and validate_key(account).casefold().startswith(PERSON_KEY_PREFIX)
+        ):
+            raise Forbidden("account_namespace_conflict", "Account belongs to the native directory")
+        return account
 
     def require(self, *operations: str) -> None:
         if not all(_NAME.fullmatch(op) for op in operations):
@@ -155,9 +172,17 @@ class AppRuntime:
         if len(registry) != len(providers):
             raise ConfigurationError("Duplicate provider name")
         with self._lock:
+            if (
+                source is not None
+                and self._shared
+                and source.public_key == self._shared.trust.roles_key
+            ):
+                raise ConfigurationError("Provider and roles require separate keys")
             self._stop.set()
             self._stop = threading.Event()
-            self._shared = None
+            # An explicit selection replaces only the login source. None is a full reset.
+            if source is None:
+                self._shared = None
             self._source = source
             self._providers = registry
             self._schedule = None
@@ -165,12 +190,26 @@ class AppRuntime:
             self._pid = self._revision = 0
 
     def use_shared(self, trust: SharedTrust, *, short_lived: bool = False) -> None:
-        """Opt in at startup. An explicit strict manifest always takes precedence."""
+        """Use independent signed rosters even with an explicit authentication manifest."""
+        trust = replace(
+            trust,
+            location=os.getenv("LEAP_AUTH_SHARED_LOCATION", trust.location),
+            roles_location=os.getenv("LEAP_AUTH_ROLES_LOCATION", trust.roles_location),
+        )
         with self._lock:
-            if self._source is not None:
-                return
+            if self._source is not None and self._source.public_key == trust.roles_key:
+                raise ConfigurationError("Provider and roles require separate keys")
             if self._shared is None:
-                self._shared = SharedState(self.app, trust, short_lived)
+                shared = SharedState(self.app, trust, short_lived)
+                if self._source is None:
+                    installed = _installed(self.app)
+                    if installed:
+                        self.configure(shared.strict_selection(), providers=installed)
+                if self._pid:
+                    self._stop.set()
+                    self._stop = threading.Event()
+                    self._pid = 0
+                self._shared = shared
             elif self._shared.trust != trust:
                 raise ConfigurationError("Conflicting shared trust for this application")
             elif short_lived and not self._pid:
@@ -185,13 +224,11 @@ class AppRuntime:
             selected = self.snapshot()
             revision, provider = selected.revision, selected.name
             if self._source is not None:
-                source = "cache"
-            if self._shared is not None:
+                source = "remote" if self._schedule and self._schedule.remote else "cache"
+            elif self._shared is not None:
                 active, source = self._shared.current()
                 if active != revision:
                     source = "seed" if revision == 1 else "cache"
-            elif self._schedule and self._schedule.remote:
-                source = "remote"
         except (ConfigurationError, Retryable):
             provider, source = "unavailable", "unavailable"
         policy = self._shared.policy() if self._shared else None
@@ -255,40 +292,49 @@ class AppRuntime:
         if self._shared is not shared:
             raise Retryable("auth_roles_unavailable", "Central owner roster is unavailable")
 
-    def _owner_accounts_policy(
-        self, reader: DirectoryClient, authority: str
-    ) -> tuple[SharedState, RolePolicyV2]:
-        if not isinstance(cast(object, reader), DirectoryClient) or not isinstance(
-            cast(object, authority), str
-        ):
-            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory configuration")
-        prefix = reader.config.issuer.rstrip("/") + "/feishu/"
-        tenant = authority.removeprefix(prefix)
-        if (
-            not authority.startswith(prefix)
-            or not valid_user_id(tenant)
-            or any(char in tenant for char in "/?#")
-        ):
-            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory authority")
+    def _owner_roster(self) -> SharedState:
         shared = self._shared
         if shared is None or not shared.trust.central_owners or shared.trust.roles_version != 2:
             raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
-        self.snapshot()
+        return shared
+
+    def _owner_accounts_policy(
+        self, reader: DirectoryClient | None, authority: str, shared: SharedState
+    ) -> RolePolicyV2:
+        try:
+            validate_key(authority)
+            if self.snapshot().provider is None:
+                if not isinstance(reader, DirectoryClient):
+                    raise ValueError("Invalid native reader")
+                prefix = reader.config.issuer.rstrip("/") + "/feishu/"
+                tenant = authority.removeprefix(prefix)
+                if (
+                    not authority.startswith(prefix)
+                    or not valid_user_id(tenant)
+                    or any(char in tenant for char in "/?#")
+                ):
+                    raise ValueError("Invalid native authority")
+        except ValueError as exc:
+            raise InvalidResponse(
+                "owner_accounts_invalid", "Invalid owner directory authority"
+            ) from exc
         if self._shared is not shared:
             raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
         policy = shared.policy()
         if not isinstance(policy, RolePolicyV2):
             raise Retryable("owner_accounts_unavailable", "Central owner roster is unavailable")
-        return shared, policy
+        return policy
 
     def _owner_accounts_result(
         self,
-        reader: DirectoryClient,
+        reader: DirectoryClient | None,
         authority: str,
         shared: SharedState,
         policy: RolePolicyV2,
         payload: dict[str, Any],
     ) -> frozenset[str]:
+        if not isinstance(cast(object, payload), dict):
+            raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory response")
         accounts = payload.get("accounts")
         revision = payload.get("revision")
         if (
@@ -305,8 +351,12 @@ class AppRuntime:
             if not all(isinstance(account, str) for account in entries):
                 raise ValueError("Invalid account")
             persons = cast(list[str], entries)
+            native = self.snapshot().provider is None
             for account in persons:
-                parse_person_key(account)
+                if native:
+                    parse_person_key(account)
+                else:
+                    validate_key(account)
             unique = frozenset(persons)
         except (ValueError, TypeError) as exc:
             raise InvalidResponse(
@@ -315,7 +365,11 @@ class AppRuntime:
         if len(unique) != len(persons):
             raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory response")
         required = frozenset(role_key(User(authority, account)) for account in unique)
-        aliases = frozenset(role_key(User(reader.config.issuer, account)) for account in unique)
+        aliases = (
+            frozenset(role_key(User(reader.config.issuer, account)) for account in unique)
+            if native and reader is not None
+            else frozenset[str]()
+        )
         if (
             revision != policy.revision
             or not required <= policy.owners
@@ -326,19 +380,46 @@ class AppRuntime:
             raise Retryable("owner_accounts_mismatch", "Owner directory and signed roster differ")
         return unique
 
-    def central_owner_accounts(self, reader: DirectoryClient, *, authority: str) -> frozenset[str]:
+    def central_owner_accounts(
+        self, reader: DirectoryClient | None, *, authority: str
+    ) -> frozenset[str]:
         """Read verified owner accounts for a protected display; never use as authorization."""
-        shared, policy = self._owner_accounts_policy(reader, authority)
-        payload = reader._send("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
-        return self._owner_accounts_result(reader, authority, shared, policy, payload)
+        shared = self._owner_roster()
+        with self.pin() as selected:
+            policy = self._owner_accounts_policy(reader, authority, shared)
+            if selected.provider is None:
+                assert reader is not None
+                payload = reader._send("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
+            else:
+                payload = self._provider_accounts(selected.provider, authority)
+                if inspect.isawaitable(payload):
+                    if inspect.iscoroutine(payload):
+                        payload.close()
+                    raise ConfigurationError("Owner directory requires an async reader")
+            return self._owner_accounts_result(reader, authority, shared, policy, payload)
 
     async def central_owner_accounts_async(
-        self, reader: DirectoryClient, *, authority: str
+        self, reader: DirectoryClient | None, *, authority: str
     ) -> frozenset[str]:
         """Asynchronously read verified owner accounts for a protected display."""
-        shared, policy = self._owner_accounts_policy(reader, authority)
-        payload = await reader._send_async("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
-        return self._owner_accounts_result(reader, authority, shared, policy, payload)
+        shared = self._owner_roster()
+        with self.pin() as selected:
+            policy = self._owner_accounts_policy(reader, authority, shared)
+            if selected.provider is None:
+                assert reader is not None
+                payload = await reader._send_async("GET", "/central-owners")  # pyright: ignore[reportPrivateUsage]
+            else:
+                payload = self._provider_accounts(selected.provider, authority)
+                if inspect.isawaitable(payload):
+                    payload = await payload
+            return self._owner_accounts_result(reader, authority, shared, policy, payload)
+
+    @staticmethod
+    def _provider_accounts(provider: Provider, authority: str) -> Any:
+        read = provider.operations.get("directory.owners")
+        if read is None:
+            raise Retryable("owner_accounts_unavailable", "Owner directory is unavailable")
+        return read(authority=authority)
 
     def _native_roster_owner(self, identity: NativeIdentity) -> bool:
         authority = f"{identity.issuer.rstrip('/')}/feishu/{identity.feishu_tenant}"
@@ -392,7 +473,7 @@ class AppRuntime:
 
     def is_native_owner(self, identity: NativeIdentity, *, platform_owner: bool = False) -> bool:
         """Evaluate a verified direct employee, never a delegated or probe token."""
-        if not self._valid_native_identity(identity):
+        if not self._valid_native_identity(identity) or self.snapshot().provider is not None:
             return False
         if (
             identity.purpose != "access"
@@ -410,7 +491,7 @@ class AppRuntime:
         self, identity: NativeIdentity, *, platform_owner: bool = False
     ) -> bool:
         """Evaluate installation eligibility only, never business access."""
-        if not self._valid_native_identity(identity):
+        if not self._valid_native_identity(identity) or self.snapshot().provider is not None:
             return False
         actor = identity.actor
         if (
@@ -486,10 +567,11 @@ class AppRuntime:
             source = self._source
             shared = self._shared
         if shared is not None:
-            shared.update(force=force)
-            return
-        if source is None:
-            return
+            shared.update(force=force, roles_only=source is not None)
+        if source is not None:
+            self._refresh_source(source, force=force)
+
+    def _refresh_source(self, source: PublicConfig, *, force: bool) -> None:
         schedule = source.read(self.app, self._check, force=force)
         with self._lock:
             if source is self._source and (
@@ -497,35 +579,47 @@ class AppRuntime:
             ):
                 self._schedule = schedule
 
-    def _poll(self, stop: threading.Event, interval: int, immediate: bool = False) -> None:
-        while immediate or not stop.wait(interval):
-            immediate = False
-            try:
-                self.refresh()
-            except (ConfigurationError, Retryable):
-                _LOG.warning("Provider configuration update unavailable for %s", self.app)
+    def _poll(self, interval: int, refresh: Callable[[], None], *, immediate: bool) -> None:
+        stop = self._stop
+
+        def run() -> None:
+            if not immediate and stop.wait(interval):
+                return
+            while not stop.is_set():
+                try:
+                    refresh()
+                except (ConfigurationError, Retryable):
+                    _LOG.warning("Configuration update unavailable for %s", self.app)
+                if stop.wait(interval):
+                    break
+
+        threading.Thread(target=run, name=f"leap-config-{self.app}", daemon=True).start()
 
     def _start(self) -> None:
         with self._lock:
             source, shared = self._source, self._shared
             if self._pid == os.getpid():
                 return
-            # A server can use the current credential verifier while its first poll runs.
+            short_lived = shared is not None and shared.short_lived
             if shared is not None:
-                shared.update(force=False, cache_only=not shared.short_lived)
-                interval = 0 if shared.short_lived else shared.trust.poll_seconds
-            elif source is not None:
-                self.refresh(force=False)
-                interval = source.poll_seconds
-            else:
-                return
-            if interval:
-                threading.Thread(
-                    target=self._poll,
-                    args=(self._stop, interval, shared is not None),
-                    name=f"leap-config-{self.app}",
-                    daemon=True,
-                ).start()
+                shared.update(
+                    force=False, cache_only=not short_lived, roles_only=source is not None
+                )
+            if source is not None:
+                self._refresh_source(source, force=False)
+            if not short_lived:
+                if source is not None and source.poll_seconds:
+                    self._poll(
+                        source.poll_seconds,
+                        lambda: self._refresh_source(source, force=True),
+                        immediate=False,
+                    )
+                if shared is not None:
+                    self._poll(
+                        shared.trust.poll_seconds,
+                        lambda: shared.update(force=True, roles_only=source is not None),
+                        immediate=True,
+                    )
             self._pid = os.getpid()
 
     def snapshot(self) -> Dispatch:
@@ -537,7 +631,7 @@ class AppRuntime:
         if self._pid != os.getpid():
             self._start()
         with self._lock:
-            if self._shared is not None:
+            if self._source is None and self._shared is not None:
                 revision, _ = self._shared.current()
                 if revision == 1:
                     return _SEED

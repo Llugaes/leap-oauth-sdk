@@ -35,6 +35,7 @@ class SharedTrust:
     roles_key: bytes
     poll_seconds: int = 60
     cache_dir: Path | None = None
+    roles_location: str | None = field(default=None, kw_only=True)
     roles_version: int = field(default=1, kw_only=True)
     roles_max_stale_seconds: int | None = field(default=None, kw_only=True)
     # Prefer the current roster over legacy platform proofs. Business code decides
@@ -62,13 +63,22 @@ class SharedTrust:
             or self.roles_max_stale_seconds < 0
         ):
             raise ConfigurationError("Invalid roles offline limit")
-        if not Path(self.location).is_absolute():
-            url = urlsplit(self.location)
-            if url.query or url.fragment or url.scheme != "https" or not url.hostname:
+        for location in (self.location, self.roles_location):
+            if location is None or Path(location).is_absolute():
+                continue
+            url = urlsplit(location)
+            if (
+                url.query
+                or url.fragment
+                or url.scheme != "https"
+                or not url.hostname
+                or url.username is not None
+            ):
                 raise ConfigurationError("Expected an HTTPS or absolute configuration directory")
 
     def sources(self) -> tuple[PublicConfig, PublicConfig | _RolesV2Source]:
         base = self.location.rstrip("/")
+        roles = (self.roles_location or self.location).rstrip("/")
         cache = self.cache_dir
         if cache is None:
             configured = os.getenv("LEAP_AUTH_CACHE_DIR")
@@ -78,14 +88,14 @@ class SharedTrust:
         )
         if self.roles_version == 2:
             return selection, _RolesV2Source(
-                f"{base}/roles-v2.jws",
+                f"{roles}/roles-v2.jws",
                 self.roles_key,
                 cache,
                 self.poll_seconds,
                 max_stale=self.roles_max_stale_seconds,
             )
         return selection, _RolesSource(
-            f"{base}/roles.jws", self.roles_key, cache, self.poll_seconds
+            f"{roles}/roles.jws", self.roles_key, cache, self.poll_seconds
         )
 
 
@@ -246,7 +256,22 @@ def resolve_roles(
     return Roles(central_owner, False, owner, local_developer is True)
 
 
+class _StrictSelectionSource(PublicConfig):
+    """Deployments with installed alternatives must never fall back to the startup seed."""
+
+    _prefix = b"leap-shared-strict-v1\0"
+    _slot = 1
+
+    def _verify(self, data: bytes, app: str, now: int) -> Manifest:
+        manifest = super()._verify(data, "shared", now)
+        if manifest.revision <= 1:
+            raise ConfigurationError("Reserved shared revision")
+        return manifest
+
+
 class _SelectionSource(PublicConfig):
+    _slot = 3
+
     def _verify(self, data: bytes, app: str, now: int) -> Manifest:
         manifest = super()._verify(data, "shared", now)
         # With an offline startup default, accepting a different issuer would allow downgrade.
@@ -256,6 +281,8 @@ class _SelectionSource(PublicConfig):
 
 
 class _RolesSource(PublicConfig):
+    _slot = 1
+
     def _verify(self, data: bytes, app: str, now: int) -> RolePolicy:
         return verify_roles(data, self.public_key, app=app, now=now)
 
@@ -314,8 +341,15 @@ class SharedState:
         self._roles_v2_floor = 0
         self._lock = threading.Lock()
 
-    def update(self, *, force: bool, cache_only: bool = False) -> None:
-        for source in (self.selection, self.roster):
+    def strict_selection(self) -> PublicConfig:
+        source = self.selection
+        return _StrictSelectionSource(
+            source.location, source.public_key, source.cache_dir, source.poll_seconds
+        )
+
+    def update(self, *, force: bool, cache_only: bool = False, roles_only: bool = False) -> None:
+        sources = (self.roster,) if roles_only else (self.selection, self.roster)
+        for source in sources:
             try:
                 if cache_only:
                     schedule = source.read_cached(self.app)

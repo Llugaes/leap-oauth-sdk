@@ -8,9 +8,9 @@ from typing import Any, Literal, Protocol
 from ._bearer import validate_token
 from .browser import AuthorizationRequest, LogoutScope
 from .cookie_session import CookieSession
-from .directory import Candidate, GrantTarget, LookupResult, SearchPage
+from .directory import Candidate, GrantTarget, LookupResult, SakamotoDirectory, SearchPage
 from .employee import EmployeeProvider, Request, User, VerifiedEmployee, validate_key
-from .errors import InvalidResponse, ReauthRequired
+from .errors import Forbidden, InvalidResponse, ReauthRequired
 from .native import DirectoryPerson, parse_person_key, select_native_profile, valid_user_id
 from .web import WebSession
 
@@ -148,12 +148,13 @@ class BrowserCookieProvider:
     def __init__(
         self,
         runtime: Dispatch,
-        default: EmployeeProvider,
+        default: EmployeeProvider | None,
         *,
         access: Callable[[Request], BrowserCookieAccess],
         audience: str,
         client_id: str,
         directory: object = None,
+        authority: str | None = None,
     ) -> None:
         self._runtime = runtime
         self._default = default
@@ -161,19 +162,26 @@ class BrowserCookieProvider:
         self._audience = audience
         self._client_id = client_id
         self.directory = directory
+        self._authority = validate_key(
+            authority
+            if authority is not None
+            else (default.authority if default is not None else ""),
+            "browser authority",
+        )
 
     @property
     def authority(self) -> str:
-        return self._default.authority
+        return self._authority
 
     async def authenticate(self, request: Request) -> VerifiedEmployee:
         access = self._access(request)
-
         built_in: list[VerifiedEmployee] = []
 
         async def fallback(
             load: Callable[[], CookieSession | None], *, audience: str, client_id: str
         ) -> BrowserCookieProof | VerifiedEmployee:
+            if self._default is None:
+                raise ReauthRequired("browser_session_missing", "Missing browser session")
             verified = await self._default.authenticate(request)
             built_in.append(verified)
             return verified
@@ -275,11 +283,20 @@ def directory_candidate(authority: str, person: DirectoryPerson) -> DirectoryCan
 class DirectoryEntry:
     """A reader that returns identities in an application's configured authority."""
 
-    def __init__(self, runtime: Dispatch, *, authority: str) -> None:
+    def __init__(
+        self,
+        runtime: Dispatch,
+        *,
+        authority: str,
+        check_account: Callable[[str], str] | None = None,
+    ) -> None:
         self._runtime = runtime
+        self._check_account = check_account
         self.authority = validate_key(authority, "directory authority")
 
     def _check(self, candidate: Candidate) -> None:
+        if self._check_account is not None:
+            self._check_account(candidate.user.account)
         if candidate.user.authority != self.authority:
             raise InvalidResponse("directory_authority_mismatch", "Unexpected directory authority")
 
@@ -325,6 +342,40 @@ class DirectoryEntry:
     async def grant(
         self, default: Callable[[str], Awaitable[GrantTarget]], *, account: str
     ) -> GrantTarget:
+        if self._check_account is not None:
+            self._check_account(account)
         target = await self._runtime.call("directory.grant", default, validate_key(account))
         target.require_match(authority=self.authority, account=account)
         return target
+
+
+class SiteDirectory:
+    """Dispatch the standard site directory operations against an optional legacy reader."""
+
+    def __init__(self, entry: DirectoryEntry, default: SakamotoDirectory | None = None) -> None:
+        self.entry = entry
+        self.authority = entry.authority
+        self.default = default
+
+    def _reader(self) -> SakamotoDirectory:
+        if self.default is None:
+            raise Forbidden("directory_unavailable", "Employee directory is not configured")
+        return self.default
+
+    async def search(self, *, query: str, limit: int) -> SearchPage:
+        async def search(query: str, limit: int) -> SearchPage:
+            return await self._reader().search(query=query, limit=limit)
+
+        return await self.entry.search(search, query=query, limit=limit)
+
+    async def lookup_many(self, *, accounts: Sequence[str]) -> tuple[LookupResult, ...]:
+        async def lookup(accounts: tuple[str, ...]) -> tuple[LookupResult, ...]:
+            return await self._reader().lookup_many(accounts=accounts)
+
+        return await self.entry.lookup_many(lookup, accounts=accounts)
+
+    async def resolve_for_grant(self, *, account: str) -> GrantTarget:
+        async def grant(account: str) -> GrantTarget:
+            return await self._reader().resolve_for_grant(account=account)
+
+        return await self.entry.grant(grant, account=account)
