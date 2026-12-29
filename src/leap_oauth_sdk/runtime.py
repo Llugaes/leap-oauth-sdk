@@ -141,9 +141,11 @@ class AppRuntime:
         if not all(_NAME.fullmatch(op) for op in operations):
             raise ConfigurationError("Invalid authentication operation")
         with self._lock:
-            if not self._requirements.issuperset(operations):
-                self._requirements.update(operations)
-                self._loaded = None
+            self._requirements.update(operations)
+            # Adding a supported operation must preserve clients such as pending web logins.
+            if self._loaded is not None and self._loaded.provider is not None:
+                if not self._requirements.issubset(self._loaded.provider.operations):
+                    self._loaded = None
 
     def configure(
         self, source: PublicConfig | None, *, providers: tuple[Provider, ...] = ()

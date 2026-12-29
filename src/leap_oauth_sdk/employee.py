@@ -1,11 +1,20 @@
 """Provider-neutral employee identity and the trusted adapter contract."""
 
-from collections.abc import Callable, Mapping
+import inspect
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .cookie_session import CookieSession
-from .errors import ConfigurationError
+from .errors import ConfigurationError, Forbidden
+
+
+async def check_permission(result: None | Awaitable[None]) -> None:
+    """Allow only normal completion of a guard. Reject accidental boolean policies."""
+    if inspect.isawaitable(result):
+        result = await result
+    if result is not None:
+        raise Forbidden("permission_denied", "Expected a successful authorization check")
 
 
 class Request(Protocol):

@@ -1,0 +1,243 @@
+"""Provider-selected HTTP entry points. Keep one selection for the whole request."""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Awaitable, Callable, Collection, MutableMapping
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, cast, runtime_checkable
+from urllib.parse import urlsplit
+
+from .employee import Request, User, check_permission
+from .errors import ConfigurationError, Forbidden, OAuthSDKError
+from .facade import Auth, EmployeeActor
+from .keystone.middleware import ASGIApp
+from .mcp import MCPBinding
+from .resource import DelegatedActor, Resource
+from .resource_declaration import https_url, metadata_path, serve_documents
+from .runtime import AppRuntime, Binding, Dispatch, for_app
+from .shared import role_key
+
+
+@runtime_checkable
+class _Entry(Protocol):
+    def middleware(self, app: ASGIApp) -> ASGIApp: ...
+
+    async def require_user(self, request: Request) -> User: ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ResourceEndpoint:
+    """A local Provider supplies the verifier, discovery and optional delegation policy."""
+
+    resource: str
+    issuer: str
+    auth: Auth
+    check_delegation: Callable[[DelegatedActor], None | Awaitable[None]] | None = None
+    discovery: Callable[[ASGIApp], ASGIApp] | None = None
+
+    def __post_init__(self) -> None:
+        https_url(self.issuer)
+        origin, path = https_url(self.resource)
+        if not path or len(origin + metadata_path(path)) > 2048:
+            raise ConfigurationError("Expected a resource URL with an explicit path")
+
+    @property
+    def metadata_url(self) -> str:
+        origin, path = https_url(self.resource)
+        return origin + metadata_path(path)
+
+    def middleware(self, app: ASGIApp) -> ASGIApp:
+        protected = self.auth.middleware(app)
+        if self.discovery is not None:
+            return self.discovery(protected)
+        return serve_documents(
+            protected,
+            {
+                urlsplit(self.metadata_url).path: {
+                    "resource": self.resource,
+                    "authorization_servers": [self.issuer],
+                }
+            },
+        )
+
+    async def require_user(self, request: Request) -> User:
+        return await self.auth.require_user(request)
+
+
+def error_response(exc: OAuthSDKError, *, metadata_url: str | None = None) -> Any:
+    """Starlette/FastAPI adapter. Import the optional framework only when used."""
+    response = importlib.import_module("starlette.responses")
+    headers = {"Cache-Control": "no-store", **exc.headers}
+    if exc.status == 401 and metadata_url is not None:
+        headers["WWW-Authenticate"] = f'Bearer resource_metadata="{metadata_url}"'
+    return response.JSONResponse(exc.to_dict(), status_code=exc.status, headers=headers)
+
+
+class AppAccess:
+    """One web, direct API, employee MCP or delegated endpoint for an application."""
+
+    def __init__(
+        self,
+        runtime: AppRuntime,
+        select: Callable[[], _Entry],
+        *,
+        kind: Literal["web", "api", "mcp", "obo"],
+        target: str,
+    ) -> None:
+        self._runtime = runtime
+        self._select = select
+        self._kind = kind
+        self._target = target
+        self._binding = MCPBinding[EmployeeActor]() if kind == "mcp" else None
+
+    @classmethod
+    def web(cls, app_id: str, *, origin: str) -> AppAccess:
+        """Login, callback, logout and current employee at the configured HTTPS origin."""
+        from .web_login import sakamoto_web
+
+        if https_url(origin)[1]:
+            raise ConfigurationError("Expected an origin without a path")
+        runtime = for_app(app_id)
+        bound = runtime.bind("app.web", sakamoto_web, origin=origin)
+
+        def selected() -> _Entry:
+            entry = cast(object, bound.current())
+            if not isinstance(entry, _Entry):
+                raise ConfigurationError("Expected a web login provider")
+            return entry
+
+        return cls(runtime, selected, kind="web", target=origin)
+
+    @classmethod
+    def api(cls, app_id: str, *, resource: str) -> AppAccess:
+        return cls._resource_entry(app_id, resource, "api")
+
+    @classmethod
+    def mcp(cls, app_id: str, *, resource: str) -> AppAccess:
+        return cls._resource_entry(app_id, resource, "mcp")
+
+    @classmethod
+    def obo(cls, app_id: str, *, resource: str) -> AppAccess:
+        return cls._resource_entry(app_id, resource, "obo")
+
+    @classmethod
+    def _resource_entry(
+        cls, app_id: str, resource: str, kind: Literal["api", "mcp", "obo"]
+    ) -> AppAccess:
+        from .sakamoto_access import sakamoto_delegated, sakamoto_employee
+
+        if not https_url(resource)[1]:
+            raise ConfigurationError("Expected an explicit resource path")
+        runtime = for_app(app_id)
+        factory = sakamoto_delegated if kind == "obo" else sakamoto_employee
+        bound = runtime.bind("app." + kind, factory, resource=resource)
+
+        def selected() -> ResourceEndpoint:
+            endpoint = cast(object, bound.current())
+            if not isinstance(endpoint, ResourceEndpoint) or endpoint.resource != resource:
+                raise ConfigurationError("Provider returned the wrong resource")
+            required = Resource if kind in ("mcp", "obo") else Auth
+            if not isinstance(cast(object, endpoint.auth), required):
+                raise ConfigurationError("Expected a resource verifier")
+            if kind == "obo" and not callable(endpoint.check_delegation):
+                raise ConfigurationError("Expected a delegation policy")
+            return endpoint
+
+        return cls(runtime, selected, kind=kind, target=resource)
+
+    def middleware(self, app: ASGIApp) -> ASGIApp:
+        """Wrap HTTP only. The application's lifespan belongs to the original server."""
+        if self._binding is not None:
+            raise ConfigurationError("Use mcp_app() to bind a Streamable HTTP server")
+        return self._wrap(app)
+
+    def _wrap(self, app: ASGIApp) -> ASGIApp:
+        def build(_: Dispatch) -> ASGIApp:
+            return self._select().middleware(app)
+
+        routes = Binding(self._runtime, build)
+
+        async def dispatch(scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+            if scope["type"] != "http":
+                await app(scope, receive, send)
+                return
+            try:
+                selected = routes.current()
+            except ConfigurationError:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 503,
+                        "headers": [(b"cache-control", b"no-store")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b"auth_config_unavailable"})
+                return
+            await selected(scope, receive, send)
+
+        return self._runtime.middleware(dispatch)
+
+    async def error_response(self, request: Request, exc: OAuthSDKError) -> Any:
+        """Register as the FastAPI exception handler for OAuthSDKError."""
+        entry = self._select()
+        url = entry.metadata_url if isinstance(entry, ResourceEndpoint) else None
+        return error_response(exc, metadata_url=url)
+
+    async def require_user(self, request: Request) -> User:
+        if self._kind == "obo":
+            raise Forbidden("delegated_required", "Expected a delegated request")
+        return await self._select().require_user(request)
+
+    def account_in(self, user: User, accounts: Collection[str]) -> bool:
+        """Match scoped role keys. Only the original source owns legacy account strings."""
+        if isinstance(accounts, str):
+            raise ConfigurationError("Expected a collection of exact account keys")
+        selection = self._runtime.snapshot()
+        return role_key(user) in accounts or (
+            selection.provider is None and user.account in accounts
+        )
+
+    async def require_delegated(self, request: Request) -> DelegatedActor:
+        endpoint = self._select()
+        if (
+            self._kind != "obo"
+            or not isinstance(endpoint, ResourceEndpoint)
+            or not isinstance(endpoint.auth, Resource)
+            or endpoint.check_delegation is None
+        ):
+            raise Forbidden("delegated_required", "Expected a delegated endpoint")
+        actor = await endpoint.auth.require_delegated(request)
+        if actor.audience != self._target:
+            raise Forbidden("delegation_target_mismatch", "Unexpected delegation target")
+        await check_permission(endpoint.check_delegation(actor))
+        actor.require_current()
+        return actor
+
+    def mcp_user(self, context: object) -> User:
+        """Use only the employee proof bound to this live MCP request."""
+        if self._binding is None:
+            raise ConfigurationError("Expected an MCP entry")
+        return self._binding.current_actor(context).user
+
+    def mcp_app(
+        self, server: Any, *, authorize: Callable[[User], None | Awaitable[None]]
+    ) -> ASGIApp:
+        """Keep one FastMCP transport across changes of issuer and credential format."""
+        binding = self._binding
+        if binding is None:
+            raise ConfigurationError("Expected an MCP entry")
+        from .mcp import employee_transport
+
+        def current() -> Resource:
+            endpoint = self._select()
+            if not isinstance(endpoint, ResourceEndpoint) or not isinstance(
+                endpoint.auth, Resource
+            ):
+                raise ConfigurationError("Expected an MCP resource verifier")
+            return endpoint.auth
+
+        transport = employee_transport(
+            server, binding, self._target, current, authorize, self.error_response
+        )
+        return self._wrap(transport)

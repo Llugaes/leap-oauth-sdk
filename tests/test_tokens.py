@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import httpx
@@ -35,14 +34,22 @@ def test_valid_token_returns_context(config, key, claims) -> None:
     assert context.browser_session_id == "bsid-1"
 
 
+@pytest.mark.parametrize(("field", "offset"), [("exp", -120), ("nbf", 120)])
+def test_invalid_token_time_requires_reauthentication(config, key, claims, field, offset) -> None:
+    # Anchor the test to issuance. A long suite can outlive the time set at collection.
+    payload = claims()
+    payload[field] = payload["iat"] + offset
+    with pytest.raises(ReauthRequired) as exc_info:
+        _verifier(config, key).verify(key.sign(payload))
+    assert exc_info.value.code == "access_token_invalid"
+
+
 @pytest.mark.parametrize(
     ("overrides", "code"),
     [
         ({"aud": "other-service"}, "access_token_invalid"),
         ({"aud": [AUDIENCE]}, "access_token_invalid"),
         ({"iss": "https://evil.example.com"}, "access_token_invalid"),
-        ({"exp": int(time.time()) - 120}, "access_token_invalid"),
-        ({"nbf": int(time.time()) + 120}, "access_token_invalid"),
         ({"jti": None}, "access_token_invalid"),
         ({"nbf": None}, "access_token_invalid"),
         ({"ver": "other.v1"}, "access_token_version_rejected"),

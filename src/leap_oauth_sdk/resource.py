@@ -224,6 +224,12 @@ class VerifiedResource:
     native: NativeIdentity | None = None
     request_id: object | None = None
     session_check_ms: float = 0.0
+    client_id: str | None = field(default=None, kw_only=True)
+
+    @property
+    def oauth_client_id(self) -> str | None:
+        """An adapter can supply a verified client ID without a native identity."""
+        return self.native.client_id if self.native is not None else self.client_id
 
     def employee(self) -> VerifiedEmployee:
         if not isinstance(self.actor, VerifiedEmployee):

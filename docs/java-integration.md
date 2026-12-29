@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。当前参考源码为 Python `leap-oauth-sdk 0.6.3`；业务端无需运行 Python 服务，只需实现自己使用的接收器和可选网页登录适配。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。当前正式版为 Python `leap-oauth-sdk 0.6.3`。本目录的 `0.6.4.dev1` 候选演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
 
 ## 只接网页登录
 
@@ -15,12 +15,14 @@
 3. API 员工客户端或 MCP Host 使用 DCR 和 PKCE S256，授权请求的 `resource` 为完整 API/MCP URL。OBO 由已有 Bot 使用自己的签发凭据和 Bot 本入口签出的原生员工源票调用 `/api/v2/feishu/token/exchange`，请求精确目标受众和 `purpose=access`。首次成功授权或换票后再按 `?resource=` 读签发端资源元数据。
 4. 用 JWT/JWKS 库及下方合同验证签名、精确 audience、企业、用途与来源。OAuth 员工入口要求本人，OBO 入口检查已验证代理及其来源。将已验证的 `(authority, person_key)` 交给业务权限代码，缺少本地授权返回 403。审计记录已验证的人及真实代理。已有机器身份沿用独立的既有登记与验票入口。
 
-可直接对照 [Python 资源端和 Bot 调用示例](../README.md#从零发布-apimcp-或-bot-委托资源) 的公开文档和请求。业务只需实现对应的 HTTP 路由、验票和授权。
+可直接对照 [Python 资源端和 Bot 调用示例](../README.md#从零发布-apimcp-或-bot-委托资源) 的公开文档和请求。切换测试签发方时固定业务路由和数据权限，按 `(authority, account)` 区分不同来源的同名账号，验证旧票、错误代理与过期回调被拒绝。
 
 ## 参考源码
 
 | 文件/对象 | 应复用的规则 |
 | --- | --- |
+| [app_access.py](../src/leap_oauth_sdk/app_access.py) 与 [sakamoto_access.py](../src/leap_oauth_sdk/sakamoto_access.py) | 候选业务入口、请求期固定来源与默认资源适配 |
+| [web_login.py](../src/leap_oauth_sdk/web_login.py) 与 [obo.py](../src/leap_oauth_sdk/obo.py) | 默认网页的回调和 Cookie 绑定、委托调用两端的来源核对 |
 | [native.py](../src/leap_oauth_sdk/native.py) 的 NativeAccessTokenVerifier | 原生必填字段、企业/用途/来源、sub/person、actor 和寿命检查 |
 | [tokens.py](../src/leap_oauth_sdk/tokens.py) 与 JWKS 调用链 | 注册声明、受信选钥、缓存/受控轮换、失败分类 |
 | [config.py](../src/leap_oauth_sdk/config.py) | 显式配置、算法白名单、超时和大小边界 |

@@ -9,16 +9,18 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from ._bearer import header_matches, token_digest, validate_token
-from .employee import validate_key
+from .employee import Request, User, check_permission, validate_key
 from .errors import Forbidden, OAuthSDKError, ReauthRequired, Retryable
+from .facade import EmployeeActor
 from .keystone.middleware import ASGIApp
-from .resource import Resource, ServiceActor
+from .providers import bearer_token
+from .resource import Resource, ServiceActor, require_proof
 
 type _Message = MutableMapping[str, Any]
 
@@ -205,8 +207,8 @@ class MCPBinding[T]:
             actor = resource.bind_verified(proof)
             if isinstance(actor, ServiceActor):
                 client_id = subject = actor.subject_id
-            elif proof.native is not None:
-                client_id = proof.native.client_id
+            elif proof.oauth_client_id is not None:
+                client_id = proof.oauth_client_id
                 subject = actor.user.account
             else:
                 raise ValueError("A verified OAuth client ID is required")
@@ -551,3 +553,65 @@ class MCPBinding[T]:
 
 
 __all__ = ["MCPBinding"]
+
+
+def employee_transport(
+    server: Any,
+    binding: MCPBinding[EmployeeActor],
+    resource: str,
+    current: Callable[[], Resource],
+    authorize: Callable[[User], None | Awaitable[None]],
+    on_error: Callable[[Request, OAuthSDKError], Any],
+) -> ASGIApp:
+    """Authenticate before initialize and bind the same verified identity to tool calls."""
+    from urllib.parse import urlsplit
+
+    if server.settings.streamable_http_path != urlsplit(resource).path:
+        raise ValueError("MCP transport path must match the declared resource")
+    if server.settings.auth is not None or not server.settings.stateless_http:
+        raise ValueError("Expected a stateless FastMCP server with SDK-managed authentication")
+
+    requests = importlib.import_module("starlette.requests")
+    auth = importlib.import_module("starlette.authentication")
+    bearer = importlib.import_module("mcp.server.auth.middleware.bearer_auth")
+    context = importlib.import_module("mcp.server.auth.middleware.auth_context")
+    transport = context.AuthContextMiddleware(server.streamable_http_app())
+    path = urlsplit(resource).path.encode("ascii")
+
+    async def gate(scope: _Message, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await transport(scope, receive, send)
+            return
+        if scope.get("raw_path", scope["path"].encode()) != path:
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        request = requests.Request(scope)
+        try:
+            entry = current()
+            token = bearer_token(request)
+            proof = await asyncio.to_thread(entry.verify, token)
+            actor = require_proof(entry.bind_verified(proof), EmployeeActor)
+            if not proof.oauth_client_id:
+                raise ReauthRequired("mcp_client_required", "Expected a verified OAuth client")
+            await check_permission(authorize(actor.user))
+            actor.require_current()
+            access = binding.access_token(
+                token,
+                actor,
+                client_id=proof.oauth_client_id,
+                subject=actor.user.account,
+                expires_at=proof.actor.expires_at,
+                current=actor.is_current,
+                resource=resource,
+            )
+        except OAuthSDKError as exc:
+            response = await on_error(request, exc)
+            await response(scope, receive, send)
+            return
+        scope["user"] = bearer.AuthenticatedUser(access)
+        scope["auth"] = auth.AuthCredentials(access.scopes)
+        await transport(scope, receive, send)
+
+    return binding.middleware(gate)

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from .app_access import AppAccess, ResourceEndpoint
 from .browser import (
     ROTATION_IN_PROGRESS,
     AuthorizationRequest,
@@ -47,6 +48,7 @@ from .members import (
     StoredMembers,
     version_conflict,
 )
+from .obo import delegated_token
 from .principals import (
     PickerResult,
     PrincipalCandidate,
@@ -79,7 +81,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.3"
+__version__ = "0.6.4.dev1"
 
 
 def static_dir() -> Path:
@@ -92,6 +94,7 @@ __all__ = [
     "ROTATION_IN_PROGRESS",
     "AccessTokenContext",
     "AccessTokenVerifier",
+    "AppAccess",
     "AppRuntime",
     "ApplicationAuth",
     "Auth",
@@ -151,6 +154,7 @@ __all__ = [
     "Resource",
     "ResourceBrowserVerifier",
     "ResourceDeclaration",
+    "ResourceEndpoint",
     "ResourceProvider",
     "Retryable",
     "SakamotoProvider",
@@ -170,6 +174,7 @@ __all__ = [
     "__version__",
     "audit_fields",
     "classify_response",
+    "delegated_token",
     "for_app",
     "require_proof",
     "role_key",

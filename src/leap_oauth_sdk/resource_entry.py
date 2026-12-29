@@ -61,7 +61,7 @@ def _proof(credential: ResourceCredential) -> VerifiedResource:
             credential.purpose,
             {},
         )
-    return CredentialProof(actor, credential=credential)
+    return CredentialProof(actor, credential=credential, client_id=credential.client_id)
 
 
 class _Provider:

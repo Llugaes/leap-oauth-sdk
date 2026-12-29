@@ -21,7 +21,7 @@ type _Document = dict[str, str | list[str]]
 type _Message = MutableMapping[str, Any]
 
 
-def _https_url(value: object) -> tuple[str, str]:
+def https_url(value: object) -> tuple[str, str]:
     # Match the registration service's exact public HTTPS resource URL rules.
     error = ConfigurationError("Expected a canonical HTTPS URL")
     if (
@@ -64,7 +64,7 @@ def _encode(document: _Document) -> bytes:
     return json.dumps(document, separators=(",", ":")).encode("ascii")
 
 
-def _metadata_path(path: str) -> str:
+def metadata_path(path: str) -> str:
     return _METADATA_PATH + ("" if path == "/" else path)
 
 
@@ -84,8 +84,8 @@ class ResourceDeclaration:
     redirect_uris: Sequence[str] = ()
 
     def __post_init__(self) -> None:
-        _https_url(self.issuer)
-        _, origin_path = _https_url(self.origin)
+        https_url(self.issuer)
+        _, origin_path = https_url(self.origin)
         if origin_path:
             raise ConfigurationError("origin must not have a path")
         if not self.name.strip() or len(self.name) > 200:
@@ -113,17 +113,17 @@ class ResourceDeclaration:
         callback_paths = {self._app_path(uri) for uri in self.redirect_uris}
         discovery_paths = {_CLIENT_PATH}
         for path in resource_paths:
-            metadata_path = _metadata_path(path)
-            if len(self.origin + metadata_path) > 2048:
+            discovery_path = metadata_path(path)
+            if len(self.origin + discovery_path) > 2048:
                 raise ConfigurationError("Derived protected resource metadata URL is too long")
-            discovery_paths.add(metadata_path)
+            discovery_paths.add(discovery_path)
         if (resource_paths | callback_paths) & discovery_paths:
             raise ConfigurationError("Resources and callbacks must not use their discovery paths")
         if len(_encode(self.manifest())) > _MAX_DOCUMENT_BYTES:
             raise ConfigurationError("Application manifest exceeds 5120 bytes")
 
     def _app_path(self, value: str) -> str:
-        origin, path = _https_url(value)
+        origin, path = https_url(value)
         if origin != self.origin or not path:
             raise ConfigurationError("Resource and callback URLs need an explicit same-origin path")
         return path
@@ -146,7 +146,7 @@ class ResourceDeclaration:
     def metadata_url(self, resource: str) -> str:
         if resource not in self.resources:
             raise ConfigurationError("Resource is not declared by this application")
-        return self.origin + _metadata_path(self._app_path(resource))
+        return self.origin + metadata_path(self._app_path(resource))
 
     def metadata(self, resource: str) -> _Document:
         if resource not in self.resources:
@@ -157,35 +157,39 @@ class ResourceDeclaration:
         """Serve the documents on exact GET/HEAD paths and delegate other requests."""
         documents = {_CLIENT_PATH: self.manifest()}
         for resource in self.resources:
-            documents[_metadata_path(self._app_path(resource))] = self.metadata(resource)
-        bodies = {path.encode("ascii"): _encode(document) for path, document in documents.items()}
+            documents[metadata_path(self._app_path(resource))] = self.metadata(resource)
+        return serve_documents(app, documents)
 
-        async def discovery(
-            scope: _Message,
-            receive: Callable[[], Awaitable[_Message]],
-            send: Callable[[_Message], Awaitable[None]],
-        ) -> None:
-            if scope["type"] == "http" and scope.get("method") in {"GET", "HEAD"}:
-                raw_path = scope.get("raw_path")
-                if raw_path is None:
-                    path: str = scope["path"]
-                    # ASGI raw_path is optional. Decoded paths cannot prove exact URI encoding.
-                    if path.isascii() and "%" not in path:
-                        raw_path = path.encode("ascii")
-                body = bodies.get(raw_path) if isinstance(raw_path, bytes) else None
-                if body is not None:
-                    headers = [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                    ]
-                    await send({"type": "http.response.start", "status": 200, "headers": headers})
-                    await send(
-                        {
-                            "type": "http.response.body",
-                            "body": b"" if scope["method"] == "HEAD" else body,
-                        }
-                    )
-                    return
-            await app(scope, receive, send)
 
-        return discovery
+def serve_documents(app: ASGIApp, documents: dict[str, _Document]) -> ASGIApp:
+    bodies = {path.encode("ascii"): _encode(document) for path, document in documents.items()}
+
+    async def discovery(
+        scope: _Message,
+        receive: Callable[[], Awaitable[_Message]],
+        send: Callable[[_Message], Awaitable[None]],
+    ) -> None:
+        if scope["type"] == "http" and scope.get("method") in {"GET", "HEAD"}:
+            raw_path = scope.get("raw_path")
+            if raw_path is None:
+                path: str = scope["path"]
+                # ASGI raw_path is optional. Decoded paths cannot prove exact URI encoding.
+                if path.isascii() and "%" not in path:
+                    raw_path = path.encode("ascii")
+            body = bodies.get(raw_path) if isinstance(raw_path, bytes) else None
+            if body is not None:
+                headers = [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ]
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"" if scope["method"] == "HEAD" else body,
+                    }
+                )
+                return
+        await app(scope, receive, send)
+
+    return discovery
