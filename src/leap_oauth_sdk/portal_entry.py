@@ -253,18 +253,15 @@ def device_session(
     expected_client: str | None,
     require_native: bool,
 ) -> tuple[str, str, str]:
-    """Recheck a rotated root against the original device transport, including v1 renewals."""
+    """Recheck the native identity contract and the original device transport."""
     token = validate_key(data["access_token"]["token"])
     root = data["root_session"]
     client_id = validate_key(root["client_id"])
     refresh = validate_key(root["refresh_token"])
     if expected_client is not None and client_id != expected_client:
         raise ValueError("device client changed")
-    if require_native or profile == "feishu_native_v2":
-        if data.get("identity_contract") != "feishu_native_v2" or (
-            sakamoto_device_credential(client_id, refresh, profile, transition=True) != profile
-        ):
-            raise ValueError("native device contract mismatch")
-    elif not refresh.startswith("drt1."):
-        raise ValueError("v1 device contract mismatch")
+    if data.get("identity_contract") != "feishu_native_v2" or (
+        sakamoto_device_credential(client_id, refresh, profile, transition=True) != profile
+    ):
+        raise ValueError("native device contract mismatch")
     return token, client_id, refresh

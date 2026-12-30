@@ -23,8 +23,8 @@ def setup(tmp_path, monkeypatch):
         provider.public_key().public_bytes_raw(),
         signer.public_key().public_bytes_raw(),
         cache_dir=tmp_path / "cache",
-        roles_version=2,
     )
+    assert trust.roles_version == 2
     user = User("issuer", "employee")
     key = role_key(user)
 

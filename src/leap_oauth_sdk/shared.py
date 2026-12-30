@@ -36,7 +36,7 @@ class SharedTrust:
     poll_seconds: int = 60
     cache_dir: Path | None = None
     roles_location: str | None = field(default=None, kw_only=True)
-    roles_version: int = field(default=1, kw_only=True)
+    roles_version: int = field(default=2, kw_only=True)
     roles_max_stale_seconds: int | None = field(default=None, kw_only=True)
     # Prefer the current roster over legacy platform proofs. Business code decides
     # whether to use Owner membership when authorizing a request.

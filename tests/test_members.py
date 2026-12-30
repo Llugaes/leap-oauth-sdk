@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import pytest
 
 from leap_oauth_sdk import (
     JsonFileMemberStore,
+    MemberDirectory,
     MemberError,
     MemberPolicy,
     MemberService,
@@ -31,14 +32,12 @@ def _status(subject_id: str, canonical: str | None = None) -> PrincipalStatus:
     )
 
 
-class FakeDirectory:
-    """Stands in for PrincipalDirectory; its own behaviour is covered in test_principals."""
-
+class FakeDirectory(MemberDirectory):
     def __init__(self) -> None:
         self.down = False
         self.rejected: set[str] = set()
 
-    def validate(self, subject_ids: Sequence[str]) -> dict[str, PrincipalStatus]:
+    def validate(self, subject_ids: Iterable[str]) -> dict[str, PrincipalStatus]:
         if self.down:
             raise Retryable("auth_upstream_unavailable", "down")
         return {s: _status(s) for s in subject_ids}
@@ -54,7 +53,7 @@ class FakeDirectory:
             _status(i or "?", canonical="usr_ann" if i == "usr_alias" else None) for i in ids
         )
 
-    async def validate_async(self, subject_ids: Sequence[str]) -> dict[str, PrincipalStatus]:
+    async def validate_async(self, subject_ids: Iterable[str]) -> dict[str, PrincipalStatus]:
         return self.validate(subject_ids)
 
     async def canonicalize_async(self, selection):
@@ -73,7 +72,7 @@ def directory() -> FakeDirectory:
 
 @pytest.fixture
 def service(store, directory) -> MemberService:
-    return MemberService(MemberPolicy(frozenset({"usr_owner", " "})), store, directory)  # type: ignore[arg-type]
+    return MemberService(MemberPolicy(frozenset({"usr_owner", " "})), store, directory)
 
 
 def test_store_versions_atomic_writes_and_audit(store: JsonFileMemberStore, tmp_path: Path) -> None:
@@ -203,7 +202,7 @@ def test_policy_requires_an_owner() -> None:
 
 
 async def test_without_directory_members_are_listed_and_removed_but_not_added(store) -> None:
-    owner = MemberService(MemberPolicy(frozenset({"usr_owner"})), store, FakeDirectory())  # type: ignore[arg-type]
+    owner = MemberService(MemberPolicy(frozenset({"usr_owner"})), store, FakeDirectory())
     version = owner.add("usr_owner", ["usr_ann"], expected_version=store.load().version)
     service = MemberService(MemberPolicy(frozenset({"usr_owner"})), store, None)
     assert not service.can_add and owner.can_add

@@ -40,6 +40,7 @@ from .members import (
     JsonFileMemberStore,
     Member,
     MemberChange,
+    MemberDirectory,
     MemberError,
     MemberPolicy,
     MemberService,
@@ -52,7 +53,6 @@ from .obo import delegated_token
 from .principals import (
     PickerResult,
     PrincipalCandidate,
-    PrincipalDirectory,
     PrincipalSelectionError,
     PrincipalStatus,
 )
@@ -82,7 +82,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 
 
 def static_dir() -> Path:
@@ -136,6 +136,7 @@ __all__ = [
     "MCPBinding",
     "Member",
     "MemberChange",
+    "MemberDirectory",
     "MemberError",
     "MemberPolicy",
     "MemberService",
@@ -144,7 +145,6 @@ __all__ = [
     "OAuthSDKError",
     "PickerResult",
     "PrincipalCandidate",
-    "PrincipalDirectory",
     "PrincipalSelectionError",
     "PrincipalStatus",
     "Provider",

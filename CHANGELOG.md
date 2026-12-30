@@ -1,5 +1,12 @@
 # 版本记录
 
+## 0.6.5
+
+- 设备登录默认使用 Feishu native v2。旧员工登录与从旧票升级的兼容签名返回重新登录错误。已有 v2 会话继续按保存的地址续期和撤销，包括仍使用原设备地址的会话。
+- `SharedTrust` 默认消费 `roles-v2.jws`。中央 Owner 通过 Sakamoto 配置中心维护，SDK 仓库移除独立角色控制台。
+- 移除 `PrincipalDirectory`、`transition` 与 `identity_binding_export`。成员管理继续使用 `MemberService` 和业务提供的 `MemberDirectory`。保留选择结果类型、v2 目录和离线 `account_migration`。
+- 网页会话、机器验票和已配置 Provider 继续沿用原有接口。自定义 Provider 的客户端能力要求取消 `device.upgrade`。
+
 ## 0.6.4
 
 - 新增 `current_user`、`user_profile`、`complete_profile` 与 `complete_profiles`。登录仅提供账号时，可在当前目录的可见范围内按原样账号补齐姓名和邮箱。目录缺少部门或暂不可读时仍可展示原资料。

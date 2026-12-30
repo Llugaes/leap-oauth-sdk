@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-**`leap-oauth-sdk 0.6.4`** 需要 Python 3.12+。新业务可用 [AppAccess](#按应用选择鉴权来源)，已接入的服务可用 [AppAccess.existing](#存量业务接入) 继续使用原有会话和授权。
+**`leap-oauth-sdk 0.6.5`** 需要 Python 3.12+。新业务可用 [AppAccess](#按应用选择鉴权来源)，已接入的服务可用 [AppAccess.existing](#存量业务接入) 继续使用原有会话和授权。
 
 ## 先选要接入的功能
 
@@ -30,12 +30,12 @@
 从 PyPI 安装指定版本。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.4"
+python -m pip install "leap-oauth-sdk==0.6.5"
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
-示例随源码包发布。运行 `python -m pip download --no-deps --no-binary leap-oauth-sdk "leap-oauth-sdk==0.6.4"`，解压 `leap_oauth_sdk-0.6.4.tar.gz`，进入 `examples/` 目录后按下文启动。
+示例随源码包发布。运行 `python -m pip download --no-deps --no-binary leap-oauth-sdk "leap-oauth-sdk==0.6.5"`，解压 `leap_oauth_sdk-0.6.5.tar.gz`，进入 `examples/` 目录后按下文启动。
 
 ## 新业务接入网页登录
 
@@ -48,7 +48,7 @@ python -m pip install "leap-oauth-sdk==0.6.4"
 从部署环境的可信配置取得本组织的签发地址 `AUTH_ISSUER` 和飞书企业标识 `FEISHU_TENANT`。同一环境的应用可以共用这两个值。请在首次启动前固定它们，避免从待验证的令牌推断租户。替换下面的示例值，生产环境从密钥管理注入本业务独有的 `COOKIE_SECRET`，至少 32 字符，在重启和多副本之间保持一致。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.6.4" fastapi uvicorn
+python -m pip install "leap-oauth-sdk==0.6.5" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_CONTACT=owner@example.com
@@ -282,7 +282,7 @@ from leap_oauth_sdk import SharedTrust, for_app
 runtime = for_app("example")
 runtime.use_shared(SharedTrust(
     "https://auth.example.com/sdk", provider_public_bytes, roles_public_bytes,
-    roles_version=2, central_owners=True,
+    central_owners=True,
 ))
 ```
 
@@ -305,11 +305,15 @@ runtime.use_shared(SharedTrust(
 
 #### 长期角色名单
 
-从 `0.6.0.dev9` 起，部署方可在 `SharedTrust(..., roles_version=2)` 中选择 `roles-v2.jws`。它使用 `typ=leap-roles-v2`，去掉 `expires_at` 字段，变更名单才重新签发。两个版本的缓存、签名类型和版本号独立。先确认读取路径可达且内容一致，再将业务转向 v2。默认继续读取 v1。v1 的签名类型为 `leap-roles-v1`，含成员或旧规则时最多有效七天，兼容服务负责续签。
+`SharedTrust` 默认读取 `roles-v2.jws`（`typ=leap-roles-v2`）。v2 名单随变更重新签发，缓存、签名类型和版本号与 v1 各自独立。仍在运行自有 v1 发布源的部署可以显式设置 `roles_version=1`。采用中央 Owner 的业务请使用 v2。
 
 v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本同步生效。需要限制离线使用时间时，可指定 `roles_max_stale_seconds`，建议大于正常轮询间隔。计时从最近一次成功拉取并验证同版原文或更高版本开始。超时后，启用了 `central_owners=True` 的应用仅保留业务授权，使用兼容模式的应用还可显式提供当次平台证明。此选项无法识别一直返回相同旧版的站点。
 
-管理员可部署独立的[角色管理服务](https://github.com/Llugaes/leap-oauth-sdk/blob/main/apps/role-console/README.md)，通过页面维护中央 Owner。服务自动生成旧客户端需要的兼容文件。SDK 只读取签名结果，业务请求无需在线调用管理服务。
+管理员通过 Sakamoto 配置中心维护中央 Owner。SDK 按已配置的信任根读取签名名单。业务只采用自己配置的授权策略。
+
+#### 旧目录调用迁出
+
+日常查找、回显和授权复核使用 `Auth.directory` 或现有 v2 目录适配器。已接入 `MemberService` 的业务可以把自己的目录实现作为 `MemberDirectory` 传入，沿用成员存储、Owner 校验和变更审计。如需回放旧人员绑定导出或旧映射，使用归档工具与 0.6.4 的隔离环境。未来跨身份源的离线核对继续使用 `account_migration.plan_accounts`。
 
 ### 显式签名清单与本地 Provider
 
@@ -320,7 +324,7 @@ v2 消费端离线时默认沿用最近一次有效名单，撤销随新版本�
   "revision": 1,
   "apps": ["reports"],
   "provider": "sakamoto",
-  "minimum_sdk_version": "0.6.4",
+  "minimum_sdk_version": "0.6.5",
   "effective_at": 1800000000,
   "expires_at": 1800604800
 }
@@ -451,7 +455,7 @@ async def current_employee(request):
 从同版源码包取出 `examples/resource_servers.py` 和 `examples/obo_call.py`。每个示例代表一个独立服务，分别使用未登记的 HTTPS 域名。应用名 `reports` 与签名配置对应。三个入口都在原业务路径验收。
 
 ~~~bash
-python -m pip install "leap-oauth-sdk==0.6.4" fastapi uvicorn "mcp>=1.26,<2"
+python -m pip install "leap-oauth-sdk==0.6.5" fastapi uvicorn "mcp>=1.26,<2"
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="Example Reports"
 export APP_CONTACT=owner@example.com
@@ -592,7 +596,7 @@ from leap_oauth_sdk import (
 )
 
 issuer = "https://auth.example.com"
-device = DeviceClient(issuer, identity_contract="feishu_native_v2", audience="cli")
+device = DeviceClient(issuer, audience="cli")
 flow = device.start(renewable_session=True)
 show_to_user(flow.verification_uri, flow.user_code)
 session = device.wait(flow)
@@ -609,7 +613,9 @@ delegation.validate_lineage(
 )
 ~~~
 
-`verified_source` 必须是 `subject_token` 通过来源验票器的结果。代理只使用本地登记的目标和受保护的签发凭据。旧客户端按既有配置选择 `principal_v1`。设备授权的刷新、撤销和升级分别用 `refresh`、`revoke` 和 `upgrade`，本地客户端负责跨进程加锁和原子落盘。浏览器代理如需透传上游状态码，可调用 `await device.post_device_async(action, payload)`。
+`DeviceClient` 默认发起 Feishu native v2 登录。设备会话用 `refresh` 和 `revoke`，分别传入会话记录中原有的 `refresh_endpoint` 和 `revoke_endpoint`。已转为 v2 的 `drt1` 仍使用原设备地址，续期响应必须是同一客户端的 v2 会话。旧员工设备票和未标明身份合同的存量会话需要重新登录。浏览器代理可调用 `await device.post_device_async(action, payload)` 获取上游响应。本地客户端负责跨进程加锁和原子落盘。
+
+`verified_source` 必须是 `subject_token` 通过来源验票器的结果。代理只使用本地登记的目标和受保护的签发凭据。兼容客户端的机器委托继续使用原签发地址。使用 v2 员工委托时显式传入该资源的身份合同。
 
 普通委托调用默认传 `purpose="access"`。兼容旧客户端时可传 `purpose=None`，SDK 在 `principal_v1` 请求中省略该字段，在原生请求中明确发送 `access`。空字符串或未知用途会在联网前被拒绝。
 

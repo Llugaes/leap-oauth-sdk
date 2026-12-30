@@ -4,7 +4,7 @@ Rules enforced here:
 
 - owners come only from configuration; they cannot be stored, added or removed at runtime;
 - only owners add or remove members;
-- every addition is canonicalized through :class:`PrincipalDirectory` first; without a
+- every addition is canonicalized through the configured directory adapter; without a
   directory, members can be listed and removed but not added;
 - writes carry the version the admin saw, and a concurrent change fails instead of
   overwriting;
@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 from .errors import OAuthSDKError
-from .principals import PrincipalCandidate, PrincipalDirectory, PrincipalStatus
+from .principals import PrincipalCandidate, PrincipalStatus
 
 Role = Literal["owner", "member"]
 
@@ -161,9 +161,18 @@ class MemberSnapshot:
 Selection = Sequence[str | PrincipalCandidate]
 
 
+class MemberDirectory(Protocol):
+    """Account lookup and canonicalization supplied by a service's trusted directory."""
+
+    def validate(self, subject_ids: Iterable[str]) -> Mapping[str, PrincipalStatus]: ...
+    async def validate_async(self, subject_ids: Iterable[str]) -> Mapping[str, PrincipalStatus]: ...
+    def canonicalize(self, selection: Selection) -> Iterable[PrincipalStatus]: ...
+    async def canonicalize_async(self, selection: Selection) -> Iterable[PrincipalStatus]: ...
+
+
 class MemberService:
     def __init__(
-        self, policy: MemberPolicy, store: MemberStore, directory: PrincipalDirectory | None
+        self, policy: MemberPolicy, store: MemberStore, directory: MemberDirectory | None
     ) -> None:
         self._policy = policy
         self._store = store

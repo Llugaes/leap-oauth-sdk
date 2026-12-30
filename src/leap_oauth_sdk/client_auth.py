@@ -371,10 +371,10 @@ def browser_claim_binding(
         payload.get(key) for key in ("iat", "nbf", "exp", "browser_sid")
     )
     if (
-        source.get("channel") != "feishu_oauth"
+        not native
+        or source.get("channel") != "feishu_oauth"
         or "act" in payload
         or payload.get("purpose") != "access"
-        or (not native and payload.get("principal_type") != "human")
         or type(issued) is not int
         or type(nbf) is not int
         or type(expires) is not int
@@ -391,7 +391,7 @@ def browser_claim_binding(
     ):
         if not isinstance(expected, str) or not expected or payload.get(claim) != expected:
             raise Forbidden("human_browser_session_required", "browser binding required")
-    if native and payload.get("client_id") != client_id:
+    if payload.get("client_id") != client_id:
         raise Forbidden("human_browser_session_required", "browser client binding required")
     return session_id, expires
 
@@ -408,7 +408,7 @@ def legacy_root_subject(
 
     if payload.get("ver") != "sakamoto_access_token.v1" or payload.get("status") != "active":
         raise invalid("root token contract is invalid")
-    if services_only and payload.get("principal_type") not in {"service", "bot"}:
+    if payload.get("principal_type") not in {"service", "bot"}:
         raise invalid("legacy human root authentication retired")
     if any(type(payload.get(key)) is not int for key in ("iat", "nbf", "exp")):
         raise invalid("root token timestamps are invalid")

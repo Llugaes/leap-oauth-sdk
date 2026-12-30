@@ -17,11 +17,13 @@ from urllib.parse import urlsplit
 import httpx
 
 from ._client import SakamotoHTTP, Transport
-from .errors import InvalidResponse, OAuthSDKError, ReauthRequired
+from .errors import InvalidResponse, ReauthRequired
 
 DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 PRINCIPAL_DEVICE_PATH = "/api/identity/device"
 NATIVE_DEVICE_PATH = "/api/v2/feishu/device"
+_LEGACY_DEVICE_RETIRED = "legacy_human_auth_retired"
+_FRESH_DEVICE_LOGIN = "legacy device login retired; sign in with Feishu again"
 ROOT_REFRESH_PATHS = frozenset(
     {
         PRINCIPAL_DEVICE_PATH + "/refresh",
@@ -99,7 +101,7 @@ class DeviceClient(SakamotoHTTP):
         self,
         base_url: str,
         *,
-        identity_contract: str = "principal_v1",
+        identity_contract: str = "feishu_native_v2",
         audience: str | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
         http_client: httpx.Client | None = None,
@@ -125,34 +127,27 @@ class DeviceClient(SakamotoHTTP):
         audience: str | None = None,
         renewable_session: bool = False,
     ) -> DeviceStart:
+        self._require_native_login()
         target = audience or self.audience
         if not target:
             raise InvalidResponse("audience_required", "device audience is required")
         payload: dict[str, Any] = {"aud": target}
         if renewable_session:
             payload["renewable_session"] = True
-        try:
-            response = self._request_sync("POST", self.device_path + "/start", payload=payload)
-        except ReauthRequired:
-            raise
-        except OAuthSDKError as exc:
-            if (
-                self.identity_contract != "principal_v1"
-                or not renewable_session
-                or getattr(exc, "upstream_status", None) != 422
-            ):
-                raise
-            response = self._request_sync(
-                "POST", PRINCIPAL_DEVICE_PATH + "/start", payload={"aud": target}
-            )
+        response = self._request_sync("POST", NATIVE_DEVICE_PATH + "/start", payload=payload)
         return _device_start(response)
 
+    def _require_native_login(self) -> None:
+        if self.identity_contract != "feishu_native_v2":
+            raise ReauthRequired(_LEGACY_DEVICE_RETIRED, _FRESH_DEVICE_LOGIN)
+
     def poll(self, start: DeviceStart | str) -> Mapping[str, Any] | None:
+        self._require_native_login()
         device_code = start.device_code if isinstance(start, DeviceStart) else start
         if not device_code:
             raise InvalidResponse("device_code_required", "device code is required")
         response = self._request_sync(
-            "POST", self.device_path + "/poll", payload={"device_code": device_code}
+            "POST", NATIVE_DEVICE_PATH + "/poll", payload={"device_code": device_code}
         )
         status = response.get("status")
         if status == "pending":
@@ -172,17 +167,8 @@ class DeviceClient(SakamotoHTTP):
         return wait_for_device(start, self.poll, sleep=sleep, monotonic=monotonic)
 
     def upgrade(self, token: str, *, audience: str | None = None) -> Mapping[str, Any]:
-        if self.identity_contract != "principal_v1":
-            raise ReauthRequired("native_login_required", "native identity requires a fresh login")
-        target = audience or self.audience
-        if not token or not target:
-            raise InvalidResponse("request_invalid", "device upgrade inputs are required")
-        return self._request_sync(
-            "POST",
-            "/api/identity/device/session/upgrade",
-            token=token,
-            payload={"aud": target},
-        )
+        """Retired compatibility method. Start a new native device flow."""
+        raise ReauthRequired(_LEGACY_DEVICE_RETIRED, _FRESH_DEVICE_LOGIN)
 
     def refresh(
         self,
@@ -196,8 +182,8 @@ class DeviceClient(SakamotoHTTP):
         response = self._request_sync(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
         )
-        validate_device_contract(response, self.identity_contract)
-        _validate_root_binding(response, client_id)
+        validate_device_contract(response, "feishu_native_v2")
+        _validate_root_binding(response, client_id, refresh_path=path)
         return response
 
     def revoke(
@@ -225,41 +211,30 @@ class DeviceClient(SakamotoHTTP):
     async def start_async(
         self, *, audience: str | None = None, renewable_session: bool = False
     ) -> DeviceStart:
+        self._require_native_login()
         target = audience or self.audience
         if not target:
             raise InvalidResponse("audience_required", "device audience is required")
         payload: dict[str, Any] = {"aud": target}
         if renewable_session:
             payload["renewable_session"] = True
-        try:
-            response = await self._request_async(
-                "POST", self.device_path + "/start", payload=payload
-            )
-        except OAuthSDKError as exc:
-            if (
-                self.identity_contract != "principal_v1"
-                or not renewable_session
-                or getattr(exc, "upstream_status", None) != 422
-            ):
-                raise
-            response = await self._request_async(
-                "POST", PRINCIPAL_DEVICE_PATH + "/start", payload={"aud": target}
-            )
+        response = await self._request_async("POST", NATIVE_DEVICE_PATH + "/start", payload=payload)
         return _device_start(response)
 
     async def poll_async(self, start: DeviceStart | str) -> Mapping[str, Any] | None:
+        self._require_native_login()
         device_code = start.device_code if isinstance(start, DeviceStart) else start
         if not device_code:
             raise InvalidResponse("device_code_required", "device code is required")
         response = await self._request_async(
-            "POST", self.device_path + "/poll", payload={"device_code": device_code}
+            "POST", NATIVE_DEVICE_PATH + "/poll", payload={"device_code": device_code}
         )
         status = response.get("status")
         if status == "pending":
             return None
         if status != "authorized":
             raise InvalidResponse("response_invalid", "device poll response has an invalid status")
-        validate_device_contract(response, self.identity_contract)
+        validate_device_contract(response, "feishu_native_v2")
         return response
 
     async def refresh_async(
@@ -270,8 +245,8 @@ class DeviceClient(SakamotoHTTP):
         response = await self._request_async(
             "POST", path, payload={"client_id": client_id, "refresh_token": refresh_token}
         )
-        validate_device_contract(response, self.identity_contract)
-        _validate_root_binding(response, client_id)
+        validate_device_contract(response, "feishu_native_v2")
+        _validate_root_binding(response, client_id, refresh_path=path)
         return response
 
     async def revoke_async(
@@ -290,14 +265,8 @@ class DeviceClient(SakamotoHTTP):
         return response
 
     async def upgrade_async(self, token: str, *, audience: str | None = None) -> Mapping[str, Any]:
-        if self.identity_contract != "principal_v1":
-            raise ReauthRequired("native_login_required", "native identity requires a fresh login")
-        target = audience or self.audience
-        if not token or not target:
-            raise InvalidResponse("request_invalid", "device upgrade inputs are required")
-        return await self._request_async(
-            "POST", "/api/identity/device/session/upgrade", token=token, payload={"aud": target}
-        )
+        """Retired compatibility method. Start a new native device flow."""
+        return self.upgrade(token, audience=audience)
 
     async def post_device_async(self, action: str, payload: Mapping[str, Any]) -> httpx.Response:
         """Post a device-flow request and preserve the upstream HTTP response.
@@ -306,10 +275,12 @@ class DeviceClient(SakamotoHTTP):
         browser.  It intentionally leaves status codes and response bodies untouched,
         including the authorization server's 410 response for an expired flow.
         """
-        if action in {"start", "poll", "refresh", "session/revoke"}:
+        if action in {"start", "poll"} and self.identity_contract != "feishu_native_v2":
+            return httpx.Response(
+                410, json={"error": _LEGACY_DEVICE_RETIRED, "message": _FRESH_DEVICE_LOGIN}
+            )
+        if action in {"start", "poll", "refresh", "session/revoke", "revoke"}:
             path = f"{self.device_path}/{action}"
-        elif action == "revoke":
-            path = "/api/identity/device/revoke"
         else:
             raise InvalidResponse("request_invalid", "device action is not allowed")
 
@@ -345,6 +316,8 @@ def _device_start(response: Mapping[str, Any]) -> DeviceStart:
 
 
 def validate_device_contract(response: Mapping[str, Any], expected: str) -> None:
+    if expected == "principal_v1":
+        raise ReauthRequired(_LEGACY_DEVICE_RETIRED, _FRESH_DEVICE_LOGIN)
     contract = response.get("identity_contract", "principal_v1")
     if contract != expected:
         error = ReauthRequired("identity_contract_mismatch", "root identity contract mismatch")
@@ -362,27 +335,21 @@ def validate_device_contract(response: Mapping[str, Any], expected: str) -> None
             )
             error.__dict__["response"] = dict(response)
             raise error
-    else:
-        access = response.get("access_token")
-        if (
-            isinstance(access, Mapping)
-            and cast(Mapping[str, Any], access).get("version", "sakamoto_access_token.v1")
-            != "sakamoto_access_token.v1"
-        ):
-            error = ReauthRequired(
-                "identity_contract_mismatch", "v1 root identity contract mismatch"
-            )
-            error.__dict__["response"] = dict(response)
-            raise error
 
 
-def _validate_root_binding(response: Mapping[str, Any], client_id: str) -> None:
+def _validate_root_binding(
+    response: Mapping[str, Any], client_id: str, *, refresh_path: str
+) -> None:
     root = response.get("root_session")
     if not isinstance(root, Mapping):
         raise InvalidResponse("response_invalid", "renewal response lacks root session")
     root_mapping = cast(Mapping[str, Any], root)
     if root_mapping.get("client_id") != client_id:
         raise InvalidResponse("response_invalid", "root renewal client binding mismatch")
+    revoke_path = refresh_path.removesuffix("/refresh") + "/session/revoke"
+    for key, endpoint in (("refresh_endpoint", refresh_path), ("revoke_endpoint", revoke_path)):
+        if root_mapping.get(key, endpoint) != endpoint:
+            raise InvalidResponse("response_invalid", "root renewal endpoint binding mismatch")
 
 
 def _validate_root_path(path: str, allowed: frozenset[str], operation: str) -> None:

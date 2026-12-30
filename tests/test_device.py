@@ -40,17 +40,17 @@ def test_device_lifecycle_keeps_renewable_session_and_root_binding() -> None:
                 200,
                 {
                     "status": "authorized",
-                    "identity_contract": "principal_v1",
+                    "identity_contract": "feishu_native_v2",
                     "root_session": {"client_id": "device:one"},
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                 },
             ),
             (
                 200,
                 {
-                    "identity_contract": "principal_v1",
+                    "identity_contract": "feishu_native_v2",
                     "root_session": {"client_id": "device:one", "refresh_token": "new"},
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                 },
             ),
             (200, {"revoked": True}),
@@ -65,31 +65,69 @@ def test_device_lifecycle_keeps_renewable_session_and_root_binding() -> None:
     refreshed = client.refresh(client_id="device:one", refresh_token="old")
     assert refreshed["root_session"]["client_id"] == "device:one"  # type: ignore[index]
     assert client.revoke(client_id="device:one", refresh_token="new")["revoked"] is True
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in transport.calls] == [
+        "start",
+        "poll",
+        "poll",
+        "refresh",
+        "revoke",
+    ]
+    assert all("/api/v2/feishu/device/" in url for _, url, _ in transport.calls)
     assert transport.calls[0][2] == {"aud": "root", "renewable_session": True}
 
 
-def test_device_start_falls_back_to_legacy_v1_endpoint() -> None:
-    transport = _transport(
-        [
-            (422, {"detail": {"code": "device_legacy_upgrade_disabled"}}),
-            (
-                200,
-                {
-                    "device_code": "dc",
-                    "user_code": "UC",
-                    "verification_uri_complete": "https://auth/device?user_code=UC",
-                },
-            ),
-        ]
+@pytest.mark.parametrize("identity_contract", ["principal_v1", "feishu_native_v2"])
+def test_retired_upgrade_never_sends_a_credential(identity_contract) -> None:
+    transport = _transport([])
+    client = DeviceClient(
+        "https://auth.example", identity_contract=identity_contract, http_transport=transport
     )
-    client = DeviceClient("https://auth.example", audience="root", http_transport=transport)
-    assert client.start(renewable_session=True).verification_uri.endswith("user_code=UC")
-    assert transport.calls[1][1].endswith("/api/identity/device/start")
+    with pytest.raises(ReauthRequired) as denied:
+        client.upgrade("access", audience="root")
+    assert denied.value.code == "legacy_human_auth_retired"
+    assert not transport.calls
+
+
+async def test_old_login_signatures_never_use_transport() -> None:
+    class UnexpectedClient:
+        async def request(self, *args, **kwargs):
+            pytest.fail("retired method used transport")
+
+    transport = _transport([])
+    client = DeviceClient(
+        "https://auth.example",
+        identity_contract="principal_v1",
+        http_transport=transport,
+        async_http_client=UnexpectedClient(),
+    )
+    for operation in (lambda: client.start(audience="root"), lambda: client.poll("dc")):
+        with pytest.raises(ReauthRequired) as denied:
+            operation()
+        assert denied.value.code == "legacy_human_auth_retired"
+    for operation in (lambda: client.start_async(audience="root"), lambda: client.poll_async("dc")):
+        with pytest.raises(ReauthRequired) as denied:
+            await operation()
+        assert denied.value.code == "legacy_human_auth_retired"
+    with pytest.raises(ReauthRequired, match="sign in"):
+        await client.upgrade_async("access", audience="root")
+    for action in ("start", "poll"):
+        response = await client.post_device_async(action, {})
+        assert response.status_code == 410
+        assert response.json()["error"] == "legacy_human_auth_retired"
+    assert not transport.calls
 
 
 def test_device_rejects_contract_and_revoke_acknowledgement() -> None:
     mismatch = _transport(
-        [(200, {"status": "authorized", "identity_contract": "feishu_native_v2"})]
+        [
+            (
+                200,
+                {
+                    "status": "authorized",
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
+                },
+            )
+        ]
     )
     client = DeviceClient("https://auth.example", http_transport=mismatch)
     with pytest.raises(ReauthRequired, match="contract"):
@@ -109,18 +147,16 @@ def test_device_validates_configuration_and_inputs() -> None:
     with pytest.raises(ValueError, match="timeout"):
         DeviceClient("https://auth.example", timeout=0)
     client = DeviceClient("https://auth.example")
-    assert client.device_path.endswith("/api/identity/device")
+    assert client.device_path.endswith("/api/v2/feishu/device")
     with pytest.raises(InvalidResponse, match="audience"):
         client.start()
     with pytest.raises(InvalidResponse, match="device code"):
         client.poll("")
-    with pytest.raises(InvalidResponse, match="inputs"):
-        client.upgrade("")
 
 
 def test_device_native_contract_and_root_validation_failures() -> None:
     client = DeviceClient("https://auth.example", identity_contract="feishu_native_v2")
-    with pytest.raises(ReauthRequired, match="fresh login"):
+    with pytest.raises(ReauthRequired, match="sign in"):
         client.upgrade("access", audience="root")
     invalid_poll = _transport(
         [(200, {"status": "authorized", "identity_contract": "principal_v1"})]
@@ -136,8 +172,8 @@ def test_device_native_contract_and_root_validation_failures() -> None:
             (
                 200,
                 {
-                    "identity_contract": "principal_v1",
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "identity_contract": "feishu_native_v2",
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                 },
             )
         ]
@@ -152,7 +188,7 @@ def test_device_native_contract_and_root_validation_failures() -> None:
         )
 
 
-def test_device_wait_upgrade_and_exchange_helpers() -> None:
+def test_device_wait_and_exchange_helpers() -> None:
     transport = _transport(
         [
             (200, {"status": "pending"}),
@@ -160,11 +196,10 @@ def test_device_wait_upgrade_and_exchange_helpers() -> None:
                 200,
                 {
                     "status": "authorized",
-                    "identity_contract": "principal_v1",
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "identity_contract": "feishu_native_v2",
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                 },
             ),
-            (200, {"upgraded": True}),
         ]
     )
     client = DeviceClient("https://auth.example", audience="root", http_transport=transport)
@@ -175,7 +210,6 @@ def test_device_wait_upgrade_and_exchange_helpers() -> None:
         monotonic=lambda: next(now),
     )
     assert result["status"] == "authorized"
-    assert client.upgrade("access") == {"upgraded": True}
     assert client.exchange_access_token({"access_token": {"token": "t"}}) == "t"
     assert client.exchange_access_token({"access_token": "t"}) == "t"
     with pytest.raises(InvalidResponse, match="missing"):
@@ -200,16 +234,15 @@ def test_device_async_paths_and_transport_shapes() -> None:
                 {"status": "pending"},
                 {
                     "status": "authorized",
-                    "identity_contract": "principal_v1",
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "identity_contract": "feishu_native_v2",
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                 },
                 {
-                    "identity_contract": "principal_v1",
-                    "access_token": {"version": "sakamoto_access_token.v1"},
+                    "identity_contract": "feishu_native_v2",
+                    "access_token": {"version": "sakamoto_feishu_access_token.v2"},
                     "root_session": {"client_id": "c"},
                 },
                 {"revoked": True},
-                {"upgraded": True},
             ]
 
         async def request(self, method, url, **kwargs):
@@ -229,7 +262,6 @@ def test_device_async_paths_and_transport_shapes() -> None:
         refreshed = await client.refresh_async(client_id="c", refresh_token="r")
         assert refreshed["root_session"]["client_id"] == "c"  # type: ignore[index]
         assert (await client.revoke_async(client_id="c", refresh_token="r"))["revoked"] is True
-        assert (await client.upgrade_async("access"))["upgraded"] is True
 
     asyncio.run(run())
     assert _transport_result({"status": 200, "body": "{}"}) == (200, b"{}")
@@ -253,7 +285,7 @@ def test_device_http_client_and_contract_shape_errors() -> None:
                 200,
                 json={
                     "status": "authorized",
-                    "identity_contract": "principal_v1",
+                    "identity_contract": "feishu_native_v2",
                     "access_token": {"version": "wrong"},
                 },
                 request=request,
@@ -264,7 +296,7 @@ def test_device_http_client_and_contract_shape_errors() -> None:
         "https://auth.example",
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    with pytest.raises(ReauthRequired, match="v1 root"):
+    with pytest.raises(ReauthRequired, match="native"):
         client.poll("dc")
 
     with pytest.raises(Retryable, match="temporarily"):
@@ -321,7 +353,7 @@ def test_post_device_async_preserves_status_and_selects_device_routes() -> None:
                 ("poll", "/api/v2/feishu/device/poll"),
                 ("refresh", "/api/v2/feishu/device/refresh"),
                 ("session/revoke", "/api/v2/feishu/device/session/revoke"),
-                ("revoke", "/api/identity/device/revoke"),
+                ("revoke", "/api/v2/feishu/device/revoke"),
             ):
                 response = await client.post_device_async(action, {"device_code": "dc"})
                 assert response.status_code == 410

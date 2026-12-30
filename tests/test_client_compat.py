@@ -171,7 +171,6 @@ def signed_provider(tmp_path, feature, operations, *, native=False):
             "device.start",
             "device.poll",
             "device.refresh",
-            "device.upgrade",
             "device.revoke",
             "delegation.exchange",
             "entitlement.probe",
@@ -436,6 +435,17 @@ def test_probe_delegation_preserves_registered_credential_and_target_boundary():
     assert len(authority.requests) == 1
 
 
+def test_compat_client_starts_native_device_login_by_default():
+    authority = Authority()
+    client, _ = native_client_and_sessions(authority)
+    authority.give(
+        NATIVE_DEVICE_PATH + "/start",
+        {"device_code": "code", "user_code": "USER", "verification_uri": ISSUER + "/confirm"},
+    )
+    assert client.start_device_flow().device_code == "code"
+    assert not authority.replies
+
+
 def test_native_device_login_cache_rotation_and_revocation():
     authority = Authority()
     client, sessions = native_client_and_sessions(authority)
@@ -511,34 +521,47 @@ def test_native_renewal_recovers_only_the_same_rotation(lost_response):
     assert old["refresh_token"] == "nrt2.family.first"
 
 
-@pytest.mark.parametrize("status,retain", [(404, True), (503, True), (403, False)])
-def test_legacy_upgrade_retains_active_ticket_only_for_recoverable_failure(status, retain):
+@pytest.mark.parametrize("legacy_upgrade", [False, True])
+def test_retired_device_credentials_are_not_reissued(legacy_upgrade):
+    authority = Authority()
+    client, sessions = native_client_and_sessions(authority, legacy_upgrade=legacy_upgrade)
+    for saved in (
+        {"access_token": "old-direct-ticket"},
+        {"access_token": "old-access", "expires_at": EXPIRES, "refresh_token": "drt1.family.old"},
+    ):
+        with pytest.raises(SakamotoClientError) as denied:
+            sessions.renew(saved, force_refresh=False)
+        assert denied.value.code == "legacy_human_auth_retired"
+    with pytest.raises(SakamotoClientError) as denied:
+        client.upgrade_root_session("old-direct-ticket", audience=AUDIENCE)
+    assert denied.value.status == 410
+    assert not authority.requests
+
+
+def test_device_refresh_and_revoke_use_original_route_for_an_existing_native_session():
     authority = Authority()
     _, sessions = native_client_and_sessions(authority)
+
+    def migrated(token, refresh):
+        payload = native_response(token, refresh)
+        payload["root_session"].update(
+            refresh_endpoint=PRINCIPAL_DEVICE_PATH + "/refresh",
+            revoke_endpoint=PRINCIPAL_DEVICE_PATH + "/session/revoke",
+        )
+        return payload
+
+    old = root_session_envelope(migrated("first-access", "drt1.family.first"))
     authority.give("/api/identity/resources/metadata", metadata())
     authority.give("/api/identity/resources/metadata", metadata())
-    authority.give(
-        PRINCIPAL_DEVICE_PATH + "/session/upgrade", {"error": "upstream_error"}, status=status
-    )
-    token = jwt.encode(
-        {
-            "aud": AUDIENCE,
-            "exp": EXPIRES,
-            "ver": "sakamoto_access_token.v1",
-            "source": {"channel": "device"},
-        },
-        "synthetic-key-for-legacy-fixture-only",
-        algorithm="HS256",
-    )
-    saved = {"access_token": token}
-    if retain:
-        assert sessions.renew(saved, force_refresh=True) == token
-    else:
-        with pytest.raises(SakamotoClientError) as denied:
-            sessions.renew(saved, force_refresh=True)
-        assert denied.value.status == 403
-    assert authority.requests[-1][2]["Authorization"] == "Bearer " + token
-    assert saved == {"access_token": token} and not authority.replies
+    authority.give(PRINCIPAL_DEVICE_PATH + "/refresh", migrated("new-access", "drt1.family.next"))
+    retained = []
+    renewed = sessions.renew(old, force_refresh=True, retain_successor=retained.append)
+    assert retained == ["drt1.family.next"]
+    current = root_session_envelope(renewed)
+    authority.give(PRINCIPAL_DEVICE_PATH + "/session/revoke", {"revoked": True})
+    sessions.revoke(current)
+    assert json.loads(authority.requests[-1][3])["refresh_token"] == "drt1.family.next"
+    assert not authority.replies
 
 
 @pytest.mark.parametrize("portable", [False, True])
@@ -566,7 +589,7 @@ def test_existing_client_only_admits_native_account_keys_from_native_provider(tm
         )
 
 
-def test_browser_and_directory_keep_legacy_wire_and_error_mapping():
+def test_browser_wire_and_directory_retirement():
     authority = Authority()
     client, _ = native_client_and_sessions(authority)
     authority.give("/api/oauth/token", {"access_token": "browser-ticket"})
@@ -594,18 +617,15 @@ def test_browser_and_directory_keep_legacy_wire_and_error_mapping():
     assert json.loads(authority.requests[-1][3]) == {"scope": "browser"}
     authority.give("/api/identity/admin/check", {"admin": True})
     assert client.check_admin_principal("staff", token="directory-ticket")
-    authority.give("/api/principals/picker/search", {"items": ["staff"]})
-    assert client.search_principal_picker("  staff   name  ", token="directory-ticket", limit=99)[
-        "items"
-    ] == ["staff"]
-    assert parse_qs(authority.requests[-1][1].query) == {"q": ["staff name"], "limit": ["30"]}
-    authority.give("/api/principals/directory/resolve", {"subject_id": "staff"})
-    assert (
-        client.resolve_directory_principal("staff", directory_user=None, token="directory-ticket")[
-            "subject_id"
-        ]
-        == "staff"
-    )
+    for lookup in (
+        lambda: client.search_principal_picker("staff", token="directory-ticket"),
+        lambda: client.resolve_directory_principal(
+            "staff", directory_user=None, token="directory-ticket"
+        ),
+    ):
+        with pytest.raises(SakamotoClientError) as retired:
+            lookup()
+        assert retired.value.code == "principal_directory_retired" and retired.value.status == 410
     authority.give("/api/principals/validate", {"valid": ["staff"]})
     assert client.validate_principals(["staff", " staff ", ""], token="directory-ticket")[
         "valid"

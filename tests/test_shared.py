@@ -29,6 +29,7 @@ def site(tmp_path):
         provider.public_key().public_bytes_raw(),
         roles.public_key().public_bytes_raw(),
         cache_dir=tmp_path / "cache",
+        roles_version=1,
     )
     now = int(time.time())
 

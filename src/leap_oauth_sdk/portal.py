@@ -32,16 +32,15 @@ def require_portal_native_identity(context: object, sso: DirectBrowserSession | 
 
 def sakamoto_device_verification_url(data: Mapping[str, object], issuer: str, profile: str) -> str:
     """Require the built-in device flow URL to stay on its issuer and route."""
+    if profile != "feishu_native_v2":
+        raise ValueError("legacy_human_auth_retired")
     value = data.get("verification_uri_complete", data.get("verification_uri"))
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError("untrusted_verification_url")
     parsed, origin = urlsplit(value), urlsplit(issuer)
-    expected = (
-        "/api/v2/feishu/device/verify" if profile == "feishu_native_v2" else "/identity/device"
-    )
     if (
         (parsed.scheme, parsed.netloc) != (origin.scheme, origin.netloc)
-        or parsed.path != expected
+        or parsed.path != "/api/v2/feishu/device/verify"
         or parsed.fragment
     ):
         raise ValueError("untrusted_verification_url")

@@ -70,7 +70,6 @@ _FEATURES = {
         "device.start",
         "device.poll",
         "device.refresh",
-        "device.upgrade",
         "device.revoke",
         "delegation.exchange",
         "entitlement.probe",

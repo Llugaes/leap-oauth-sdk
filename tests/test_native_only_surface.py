@@ -22,7 +22,7 @@ def test_machine_wire_version_is_unchanged():
     assert DEFAULT_TOKEN_VERSION == "sakamoto_access_token.v1"
 
 
-def test_retired_public_apis_are_absent_but_recovery_data_stays_importable():
+def test_retired_apis_and_recovery_modules_are_absent():
     import leap_oauth_sdk as sdk
 
     for name in (
@@ -30,16 +30,19 @@ def test_retired_public_apis_are_absent_but_recovery_data_stays_importable():
         "TransitionAccessTokenVerifier",
         "TransitionIdentity",
         "MigrationIdentityMap",
+        "PrincipalDirectory",
         "SelfBindingResolver",
         "verify_identity_binding_export",
     ):
         assert name not in sdk.__all__ and not hasattr(sdk, name)
-    from leap_oauth_sdk.identity_binding_export import verify_identity_binding_export
-    from leap_oauth_sdk.transition import MigrationIdentityMap
+    for module in ("self_binding", "transition", "identity_binding_export"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(f"leap_oauth_sdk.{module}")
+    from leap_oauth_sdk import account_migration, members, principals
 
-    assert callable(MigrationIdentityMap) and callable(verify_identity_binding_export)
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("leap_oauth_sdk.self_binding")
+    assert callable(account_migration.plan_accounts)
+    assert not hasattr(principals, "PrincipalDirectory")
+    assert callable(members.MemberService)
 
 
 def test_native_selector_keeps_header_and_envelope_bounds(monkeypatch):

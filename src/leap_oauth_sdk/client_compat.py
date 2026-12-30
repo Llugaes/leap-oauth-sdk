@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NoReturn, cast
 
-import jwt
-
 from .client_auth import (
     PORTABLE_CONTRACT,
-    ROOT_CONTRACTS,
     SAKAMOTO_CONTRACTS,
     AuthorityResponseError,
     ClientIdentity,
@@ -145,30 +141,31 @@ class SakamotoClient:
         http_transport: Transport,
         audience: str,
         timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
-        identity_contract: str = "principal_v1",
+        identity_contract: str | None = None,
         expected_feishu_tenant: str | None = None,
         jwks_url: str | None = None,
         issuer: str | None = None,
         on_root_response: Callable[[Mapping[str, Any]], None] | None = None,
         allowed_audiences: frozenset[str] | set[str] | tuple[str, ...] | None = None,
     ) -> None:
-        if identity_contract not in {"principal_v1", "feishu_native_v2", PORTABLE_CONTRACT}:
+        contract = "feishu_native_v2" if identity_contract is None else identity_contract
+        if contract not in {"principal_v1", "feishu_native_v2", PORTABLE_CONTRACT}:
             raise SakamotoClientError(
                 "identity contract is invalid", code="identity_contract_invalid"
             )
         self._runtime = runtime
         self._verify_native = verify_native
         self._on_root_response = on_root_response
-        self.identity_contract = identity_contract
+        self.identity_contract = contract
+        # Device login defaults to native. Machine brokers may still use the original endpoint.
+        self._delegation_contract = "principal_v1" if identity_contract is None else contract
         self.audience = audience
         self.allowed_audiences = None if allowed_audiences is None else frozenset(allowed_audiences)
         self.issuer = issuer or base_url.rstrip("/")
         self.expected_feishu_tenant = expected_feishu_tenant
         self.jwks_url = jwks_url or self.issuer + "/.well-known/jwks.json"
         self.device_prefix = (
-            "/api/v2/feishu/device"
-            if identity_contract == "feishu_native_v2"
-            else "/api/identity/device"
+            "/api/v2/feishu/device" if contract == "feishu_native_v2" else "/api/identity/device"
         )
         parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
         if (
@@ -230,7 +227,7 @@ class SakamotoClient:
     def _delegation_client(self) -> DelegationClient:
         return DelegationClient(
             self.base_url,
-            identity_contract=self.identity_contract,
+            identity_contract=self._delegation_contract,
             allowed_audiences=self.allowed_audiences,
             timeout=self.timeout,
             http_transport=self._sdk_transport,
@@ -378,13 +375,11 @@ class SakamotoClient:
         return bool(payload["admin"])
 
     def search_principal_picker(self, query: str, *, token: str, limit: int = 20) -> dict[str, Any]:
-        normalized = " ".join(query.split())
-        if len(normalized) < 2:
-            raise SakamotoClientError("principal search query is too short", code="request_invalid")
-        if not token:
-            raise SakamotoClientError("principal search token is required", code="request_invalid")
-        params = urllib.parse.urlencode({"q": normalized, "limit": max(1, min(int(limit), 30))})
-        return self._request("GET", f"/api/principals/picker/search?{params}", token=token)
+        raise SakamotoClientError(
+            "legacy principal picker retired; use the employee directory",
+            code="principal_directory_retired",
+            status=410,
+        )
 
     def resolve_directory_principal(
         self,
@@ -393,15 +388,10 @@ class SakamotoClient:
         directory_user: Mapping[str, Any] | None,
         token: str,
     ) -> dict[str, Any]:
-        if not user_id or not token:
-            raise SakamotoClientError(
-                "directory resolve inputs are required", code="request_invalid"
-            )
-        payload: dict[str, Any] = {"user_id": user_id}
-        if directory_user is not None:
-            payload["directory_user"] = dict(directory_user)
-        return self._request(
-            "POST", "/api/principals/directory/resolve", payload=payload, token=token
+        raise SakamotoClientError(
+            "legacy principal binding retired; use the employee directory",
+            code="principal_directory_retired",
+            status=410,
         )
 
     def validate_principals(self, subject_ids: list[str], *, token: str) -> dict[str, Any]:
@@ -448,13 +438,6 @@ class SakamotoClient:
         if self._on_root_response is not None:
             self._on_root_response(response)
         self._validate_root_contract(response)
-        return dict(response)
-
-    def _default_upgrade_root_session(self, token: str, *, audience: str) -> dict[str, Any]:
-        try:
-            response = self._device_client.upgrade(token, audience=audience)
-        except OAuthSDKError as exc:
-            self._raise_sdk_error(exc)
         return dict(response)
 
     def _default_revoke_root_session(
@@ -511,12 +494,12 @@ class SakamotoClient:
             self._raise_provider_error(exc)
 
     def upgrade_root_session(self, token: str, *, audience: str) -> dict[str, Any]:
-        try:
-            return self._runtime.call(
-                "device.upgrade", self._default_upgrade_root_session, token, audience=audience
-            )
-        except OAuthSDKError as exc:
-            self._raise_provider_error(exc)
+        """Retired compatibility method. Start a new native device flow."""
+        raise SakamotoClientError(
+            "legacy device login retired; sign in with Feishu again",
+            code="legacy_human_auth_retired",
+            status=410,
+        )
 
     def revoke_root_session(
         self, *, client_id: str, refresh_token: str, endpoint: str | None = None
@@ -587,7 +570,7 @@ def read_client_resource_policy(
 
 
 class ContinuitySakamotoClient(SakamotoClient):
-    """Compatibility for native CLI rotation and upgrade of direct legacy device grants."""
+    """Compatibility for native CLI rotation and diagnostics."""
 
     native_diagnostic_codes = True
 
@@ -623,79 +606,6 @@ class ContinuitySakamotoClient(SakamotoClient):
             if contract in SAKAMOTO_CONTRACTS and contract != self.identity_contract:
                 raise RootContractChanged(dict(response)) from exc
         raise self._sdk_error(exc) from exc
-
-    def _default_upgrade_root_session(self, token: str, *, audience: str) -> dict[str, Any]:
-        source_expiry = None
-        source = {}
-        if self.identity_contract == "feishu_native_v2":
-            try:
-                # 仅限制本次升级的输入和期限，源票的完整验签由 Sakamoto 执行。
-                source = jwt.decode(token, options={"verify_signature": False})
-                source_expiry = source.get("exp")
-                if (
-                    audience != self.audience
-                    or source.get("aud") != audience
-                    or source.get("ver") != "sakamoto_access_token.v1"
-                    or source.get("source", {}).get("channel") != "device"
-                    or any(key in source for key in ("sid", "act", "browser_sid"))
-                    or type(source_expiry) is not int
-                    or source_expiry <= time.time()
-                ):
-                    raise ValueError("valid direct legacy device source required")
-            except (jwt.PyJWTError, ValueError, TypeError, AttributeError) as exc:
-                raise SakamotoClientError(
-                    "legacy upgrade source is invalid", code="root_token_invalid"
-                ) from exc
-        if self.identity_contract == "principal_v1":
-            try:
-                response = self._device_client.upgrade(token, audience=audience)
-            except OAuthSDKError as exc:
-                raise self._sdk_error(exc) from exc
-        else:
-            # The native service intentionally does not expose upgrade. This is the
-            # CLI's compatibility path for an old direct device JWT during rollback.
-            response = self._request(
-                "POST",
-                "/api/identity/device/session/upgrade",
-                token=token,
-                payload={"aud": audience},
-            )
-        self._validate_root_contract(response)
-        if source_expiry is not None:
-            renewal = response.get("root_session")
-            if not isinstance(renewal, Mapping):
-                raise SakamotoClientError("upgrade lacks root session", code="response_invalid")
-            renewal = cast(Mapping[str, Any], renewal)
-            expiry = renewal.get("expires_at")
-            if (
-                type(expiry) is not int
-                or not time.time() < expiry <= source_expiry
-                or response["access_token"]["expires_at"] > expiry
-                or not str(renewal.get("client_id", "")).startswith("device:")
-                or not str(renewal.get("refresh_token", "")).startswith("drt1.")
-                or renewal.get("refresh_endpoint") != "/api/identity/device/refresh"
-                or renewal.get("revoke_endpoint") != "/api/identity/device/session/revoke"
-            ):
-                raise SakamotoClientError(
-                    "upgrade exceeds original authorization", code="response_invalid"
-                )
-            signed_users: list[object] = []
-            for raw_identity in cast(Any, source.get("identities") or []):
-                if isinstance(raw_identity, Mapping):
-                    identity = cast(Mapping[str, Any], raw_identity)
-                    if (
-                        identity.get("provider") == "feishu"
-                        and identity.get("id_type") == "user_id"
-                    ):
-                        signed_users.append(identity.get("external_id"))
-            upgraded = jwt.decode(
-                self.exchange_access_token(response), options={"verify_signature": False}
-            )
-            if signed_users and signed_users != [upgraded.get("person", {}).get("user_id")]:
-                raise SakamotoClientError(
-                    "upgrade changes original identity", code="root_token_invalid"
-                )
-        return dict(response)
 
 
 _LEGACY_REFRESH = PRINCIPAL_DEVICE_PATH + "/refresh"
@@ -746,17 +656,11 @@ def _require_session_policy(envelope: Mapping[str, Any], policy: ResourcePolicy)
         raise SakamotoClientError(str(exc), code=exc.code) from exc
 
 
-def _unverified_exp(token: str) -> float:
-    # Used solely to retain an already stored access token on optional upgrade failure.
-    try:
-        part = token.split(".")[1]
-        return float(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
-    except (IndexError, ValueError, TypeError, KeyError):
-        return 0
-
-
 class DeviceSessions:
-    """Login and rotation rules shared by existing application-owned device stores."""
+    """Login and rotation rules shared by existing application-owned device stores.
+
+    The legacy_upgrade keyword remains accepted for callers on older SDK signatures.
+    """
 
     def __init__(
         self,
@@ -777,15 +681,12 @@ class DeviceSessions:
         self._verify = verify
         self._audience = audience
         self._retry_delays = retry_delays
-        self._legacy_upgrade = legacy_upgrade
 
     def _for_policy(
         self,
         policy: ResourcePolicy,
         on_root_response: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> SakamotoClient:
-        if policy.contract == "principal_v1":
-            return self._client()
         return self._client(
             identity_contract=policy.contract,
             audience=self._audience,
@@ -799,6 +700,12 @@ class DeviceSessions:
     ) -> tuple[DeviceStart, Mapping[str, Any]]:
         with self._runtime.pin():
             policy = self._policy(self._client(), audience=self._audience)
+            if policy.contract == "principal_v1":
+                raise SakamotoClientError(
+                    "legacy device login retired; sign in with Feishu again",
+                    code="legacy_human_auth_retired",
+                    status=410,
+                )
             client = self._for_policy(policy)
             started = client.start_device_flow(audience=self._audience, renewable_session=True)
             on_started(started)
@@ -813,6 +720,12 @@ class DeviceSessions:
         retain_successor: Callable[[str], None] | None = None,
     ) -> str | dict[str, Any]:
         """Return the active token or a verified replacement for the caller to store."""
+        if envelope.get("identity_contract", "principal_v1") == "principal_v1":
+            raise SakamotoClientError(
+                "legacy device login retired; sign in with Feishu again",
+                code="legacy_human_auth_retired",
+                status=410,
+            )
         with self._runtime.pin() as selection:
             _require_saved_routes(envelope, default_selected=selection.provider is None)
             policy = self._cached_policy(self._client(), audience=self._audience)
@@ -826,113 +739,50 @@ class DeviceSessions:
         force_refresh: bool,
         retain_successor: Callable[[str], None] | None,
     ) -> str | dict[str, Any]:
-        stored = envelope.get("identity_contract", "principal_v1")
-        secret = envelope.get("refresh_token")
-        token = str(envelope["access_token"])
-        legacy_device = (
-            isinstance(envelope.get("client_id"), str)
-            and envelope["client_id"].startswith("device:")
-            and isinstance(secret, str)
-            and secret.startswith("drt1.")
-            and envelope.get("refresh_endpoint", _LEGACY_REFRESH) == _LEGACY_REFRESH
-        )
-        if stored not in ROOT_CONTRACTS or (
-            stored == "feishu_native_v2" and policy.contract != stored and not legacy_device
-        ):
+        stored = envelope["identity_contract"]
+        if stored != policy.contract:
             raise SakamotoClientError(
                 "root identity contract mismatch", code="root_contract_mismatch"
             )
-
-        rollback = False
-        if secret:
-            if (
-                not force_refresh
-                and stored == policy.contract
-                and int(envelope["expires_at"]) > time.time() + 60
-            ):
-                return token
-            # A cached contract cannot authorize a new rotation.
-            policy = self._policy(self._client(), audience=self._audience)
-            _require_session_policy(envelope, policy)
-            rollback = (
-                stored == "feishu_native_v2" and policy.contract == "principal_v1" and legacy_device
+        if not force_refresh and int(envelope.get("expires_at", 0)) > time.time() + 60:
+            return str(envelope["access_token"])
+        if not envelope.get("refresh_token"):
+            raise SakamotoClientError(
+                "device session needs a fresh login", code="native_login_required", status=401
             )
-            if stored == "feishu_native_v2" and policy.contract != stored and not rollback:
-                raise SakamotoClientError(
-                    "root identity contract mismatch", code="root_contract_mismatch"
-                )
-            response, policy = self._refresh(envelope, policy, retain_successor)
-        else:
-            if self._legacy_upgrade:
-                if stored not in {"principal_v1", PORTABLE_CONTRACT}:
-                    raise SakamotoClientError(
-                        "nonrenewable root cannot follow contract", code="root_contract_mismatch"
-                    )
-                policy = self._policy(self._client(), audience=self._audience)
-                _require_session_policy(envelope, policy)
-                client = self._client(
-                    identity_contract=policy.contract,
-                    audience=self._audience,
-                    expected_feishu_tenant=policy.feishu_tenant,
-                )
-            else:
-                if stored != policy.contract:
-                    raise SakamotoClientError(
-                        "nonrenewable root cannot follow contract", code="root_contract_mismatch"
-                    )
-                client = self._client()
-            try:
-                response = client.upgrade_root_session(token, audience=self._audience)
-            except SakamotoClientError as error:
-                if self._optional_upgrade_failure(error) and _unverified_exp(token) > time.time():
-                    return token
-                raise
 
-        if not isinstance(cast(object, response), Mapping):
-            raise SakamotoClientError("renewal response is invalid", code="response_invalid")
+        # A cached contract cannot authorize a new rotation.
+        policy = self._policy(self._client(), audience=self._audience)
+        _require_session_policy(envelope, policy)
+        if stored != policy.contract:
+            raise SakamotoClientError(
+                "root identity contract mismatch", code="root_contract_mismatch"
+            )
+        response, policy = self._refresh(envelope, policy, retain_successor)
         renewal = response.get("root_session")
         if not isinstance(renewal, Mapping) or not renewal:
             raise SakamotoClientError(
                 "renewal response lacks root session", code="response_invalid"
             )
         renewal = cast(Mapping[str, Any], renewal)
-        if secret and renewal.get("client_id") != envelope["client_id"]:
+        if renewal.get("client_id") != envelope["client_id"]:
             raise SakamotoClientError(
                 "root renewal client binding mismatch", code="response_invalid"
             )
-        if rollback:
-            family = refresh_family(secret)
-            if (
-                family is None
-                or family[0] != "drt1"
-                or refresh_family(renewal.get("refresh_token")) != family
-            ):
-                raise SakamotoClientError(
-                    "root renewal family binding mismatch", code="response_invalid"
-                )
+        family = refresh_family(envelope["refresh_token"])
+        if (
+            family is not None
+            and family[0] == "drt1"
+            and refresh_family(renewal.get("refresh_token")) != family
+        ):
+            raise SakamotoClientError(
+                "root renewal family binding mismatch", code="response_invalid"
+            )
         return verify_device_session(
             response,
             policy,
             verify=self._verify,
             previous_subject=envelope.get("subject_id"),
-        )
-
-    def _optional_upgrade_failure(self, error: SakamotoClientError) -> bool:
-        if error.status == 404:
-            return True
-        return self._legacy_upgrade and (
-            error.code
-            in _VERIFICATION_UNAVAILABLE
-            | {
-                "network_error",
-                "temporarily_unavailable",
-                "feishu_native_upstream_failed",
-                "device_upgrade_consumed",
-                "device_legacy_upgrade_disabled",
-            }
-            or error.code == "upstream_error"
-            and error.status is not None
-            and error.status >= 500
         )
 
     def _refresh(
