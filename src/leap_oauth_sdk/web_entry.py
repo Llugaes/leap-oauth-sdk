@@ -271,7 +271,14 @@ class DirectoryCandidate(Candidate):
 
 def directory_candidate(authority: str, person: DirectoryPerson) -> DirectoryCandidate:
     return DirectoryCandidate(
-        User(authority, person.person_key, person.name, person.email, person.avatar_url),
+        User(
+            authority,
+            person.person_key,
+            person.name,
+            person.email,
+            person.avatar_url,
+            username=person.username,
+        ),
         person.status,
         tuple(part.name for part in person.department_path if part.name),
         locator=person.user_id,

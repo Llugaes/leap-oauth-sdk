@@ -9,7 +9,7 @@ from .errors import ConfigurationError
 from .native import NativeAccessTokenVerifier
 from .obo import bot_policy
 from .resource import DelegatedActor, Resource, SakamotoResourceProvider
-from .resource_declaration import ResourceDeclaration, https_url
+from .resource_declaration import ResourceDeclaration, deployment_contact, https_url
 
 
 def _resource(
@@ -22,7 +22,7 @@ def _resource(
             origin=https_url(resource)[0],
             issuer=issuer,
             name=os.environ["APP_NAME"],
-            contacts=(os.environ["APP_CONTACT"],),
+            contacts=(deployment_contact(),),
             resources=(resource,),
         )
     except KeyError as exc:

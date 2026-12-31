@@ -16,6 +16,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from ._signed_document import decode_document
+from .accounts import employee_aliases
 from .employee import User
 from .errors import ConfigurationError, Retryable
 from .public_config import PublicConfig, Schedule, SignedFeed
@@ -113,6 +114,11 @@ def role_key(user: User) -> str:
     """Exact scoped account fingerprint. Not a secret and not an authentication method."""
     pair = json.dumps([user.authority, user.account], ensure_ascii=True)
     return hashlib.sha256(pair.encode()).hexdigest()
+
+
+def role_keys(user: User) -> tuple[str, ...]:
+    """Exact fingerprints in this authority for current and pre-migration grants."""
+    return tuple(role_key(User(user.authority, key)) for key in employee_aliases(user))
 
 
 def _keys(value: object) -> frozenset[str]:
@@ -248,8 +254,9 @@ def resolve_roles(
     local_developer: bool,
     exclude_developer: bool,
 ) -> Roles:
-    key = role_key(user)
-    central_owner = platform_owner is True or (policy is not None and key in policy.owners)
+    central_owner = platform_owner is True or (
+        policy is not None and any(key in policy.owners for key in role_keys(user))
+    )
     # Old documents still require strict validation. Neither their Dev entries nor
     # the legacy exclude_developer argument can change a local developer grant.
     owner = central_owner or local_owner is True

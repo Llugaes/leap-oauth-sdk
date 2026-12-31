@@ -1,14 +1,12 @@
 """Default ASGI web-login adapter for the Sakamoto provider."""
 
-import json
 import logging
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping
-from dataclasses import dataclass
+from collections.abc import Callable, MutableMapping
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 import jwt
@@ -20,79 +18,25 @@ from .employee import Request, User, validate_setting
 from .errors import OAuthSDKError, ReauthRequired
 from .keystone.middleware import ASGIApp
 from .providers import BrowserCookie
-from .resource_declaration import ResourceDeclaration, serve_documents
+from .resource_declaration import ResourceDeclaration, deployment_contact, serve_documents
 from .web import WebAuth
+from .web_http import WEB_NO_STORE, Receive, Send, WebReply, WebRequest, web_cookie
+
+if TYPE_CHECKING:
+    from .relay import RelayLogin
 
 _MANIFEST = "/.well-known/sakamoto-client.json"
 _CALLBACK = "/auth/callback"
 _SESSION = "__Host-web-session"
 _FLOW = "__Host-login-flow"
-_FLOW_NAME = _FLOW.encode("ascii")
 _FLOW_TTL = 300
 _MAX_PENDING = 1024
 _PRIVATE = "leap.oauth.web_private"
-_NO_STORE = ((b"cache-control", b"no-store"), (b"referrer-policy", b"no-referrer"))
 _AUTH_ROUTES = {"/login": "GET", _CALLBACK: "GET", "/logout": "POST"}
-
-type _Header = tuple[bytes, bytes]
-type _Message = MutableMapping[str, Any]
-type _Receive = Callable[[], Awaitable[_Message]]
-type _Send = Callable[[_Message], Awaitable[None]]
-
-
-def _cookie(name: str, value: str, max_age: int) -> bytes:
-    return (f"{name}={value}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Lax").encode(
-        "ascii"
-    )
 
 
 def _session_header(value: str, age: int) -> bytes:
-    return _cookie(_SESSION, value, age)
-
-
-@dataclass(frozen=True, slots=True)
-class _Request:
-    scope: Mapping[str, Any]
-
-    def header(self, name: bytes) -> bytes | None:
-        values = [value for key, value in self.scope.get("headers", ()) if key.lower() == name]
-        return values[0] if len(values) == 1 else None
-
-    def flow(self) -> str:
-        found: bytes | None = None
-        for key, header in self.scope.get("headers", ()):
-            if key.lower() != b"cookie":
-                continue
-            for part in header.split(b";"):
-                name, _, value = part.strip().partition(b"=")
-                if name != _FLOW_NAME:
-                    continue
-                if found is not None or not value.isascii():
-                    return ""
-                found = value
-        return found.decode("ascii") if found is not None else ""
-
-
-@dataclass(frozen=True, slots=True)
-class _Reply:
-    status: int
-    body: bytes = b""
-    headers: tuple[_Header, ...] = ()
-
-    @classmethod
-    def json(cls, status: int, payload: object, headers: tuple[_Header, ...] = ()) -> "_Reply":
-        return cls(
-            status,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            ((b"content-type", b"application/json"), *headers),
-        )
-
-    async def send(self, send: _Send, *, head: bool = False) -> None:
-        headers = [*_NO_STORE, *self.headers]
-        if self.status != 204:
-            headers.append((b"content-length", str(len(self.body)).encode("ascii")))
-        await send({"type": "http.response.start", "status": self.status, "headers": headers})
-        await send({"type": "http.response.body", "body": b"" if head else self.body})
+    return web_cookie(_SESSION, value, age)
 
 
 class _DeclarationOnly(OAuthSDKError):
@@ -155,6 +99,9 @@ class WebLogin:
     async def require_user(self, request: Request) -> User:
         return await self._private_web(request).auth.require_user(request)
 
+    async def is_owner(self, request: Request) -> bool:
+        return self._private_web(request).auth.current_actor(request).has_platform_owner()
+
     async def current_user(self, request: Request) -> User:
         return await self._private_web(request).auth.current_user(request)
 
@@ -164,7 +111,7 @@ class WebLogin:
         web, source = self._browser
         protected = web.auth.middleware(app)
 
-        async def dispatch(scope: MutableMapping[str, Any], receive: _Receive, send: _Send) -> None:
+        async def dispatch(scope: MutableMapping[str, Any], receive: Receive, send: Send) -> None:
             if scope["type"] != "http":
                 await app(scope, receive, send)
                 return
@@ -179,7 +126,7 @@ class WebLogin:
                             for name, value in message.get("headers", ())
                             if name.lower() not in {b"cache-control", b"referrer-policy"}
                         ]
-                        message = {**message, "headers": [*headers, *_NO_STORE]}
+                        message = {**message, "headers": [*headers, *WEB_NO_STORE]}
                     await send(message)
 
                 await protected(scope, receive, respond)
@@ -187,17 +134,17 @@ class WebLogin:
             method = scope["method"]
             try:
                 if method != allowed:
-                    reply = _Reply.json(
+                    reply = WebReply.json(
                         405, {"detail": "Method Not Allowed"}, ((b"allow", allowed.encode()),)
                     )
                 elif path == "/login":
                     reply = self._start(web)
                 elif path == _CALLBACK:
-                    reply = await self._callback(web, source.sessions, _Request(scope))
+                    reply = await self._callback(web, source.sessions, WebRequest(scope))
                 else:
-                    reply = await self._logout(web, source, _Request(scope))
+                    reply = await self._logout(web, source, WebRequest(scope))
             except OAuthSDKError as exc:
-                reply = _Reply.json(
+                reply = WebReply.json(
                     exc.status,
                     exc.to_dict(),
                     tuple(
@@ -209,32 +156,32 @@ class WebLogin:
 
         return self._discovery(dispatch)
 
-    def _start(self, web: WebAuth) -> _Reply:
+    def _start(self, web: WebAuth) -> WebReply:
         with self._lock:
             now = time.monotonic()
             expired = [key for key, (limit, _) in self._pending.items() if limit <= now]
             for key in expired:
                 del self._pending[key]
             if len(self._pending) >= _MAX_PENDING:
-                return _Reply.json(429, {"detail": "Too Many Requests"})
+                return WebReply.json(429, {"detail": "Too Many Requests"})
             flow = web.start(explicit=True)
             handle = secrets.token_urlsafe(32)
             self._pending[handle] = (now + _FLOW_TTL, flow)
-        return _Reply(
+        return WebReply(
             303,
             headers=(
                 (b"location", flow.url.encode("ascii")),
-                (b"set-cookie", _cookie(_FLOW, handle, _FLOW_TTL)),
+                (b"set-cookie", web_cookie(_FLOW, handle, _FLOW_TTL)),
             ),
         )
 
-    def _pop(self, request: _Request) -> tuple[float, AuthorizationRequest] | None:
+    def _pop(self, request: WebRequest) -> tuple[float, AuthorizationRequest] | None:
         with self._lock:
-            return self._pending.pop(request.flow(), None)
+            return self._pending.pop(request.cookie(_FLOW), None)
 
     async def _callback(
-        self, web: WebAuth, sessions: CookieSessionManager, request: _Request
-    ) -> _Reply:
+        self, web: WebAuth, sessions: CookieSessionManager, request: WebRequest
+    ) -> WebReply:
         saved = self._pop(request)
         raw_query = request.scope.get("query_string", b"")
         try:
@@ -251,43 +198,52 @@ class WebLogin:
             or not code[0]
             or len(state) != 1
         ):
-            return _Reply.json(400, {"detail": "登录未完成，请重新发起"})
+            return WebReply.json(400, {"detail": "登录未完成，请重新发起"})
         result = await web.callback_async(code[0], saved[1], state=state[0])
         if not result.cookie or result.cookie_session is None:
-            return _Reply.json(502, {"detail": "未建立业务会话"})
+            return WebReply.json(502, {"detail": "未建立业务会话"})
         sessions.sso.require_direct_session(result.identity)
         max_age = sessions.max_age(result.cookie_session)
-        return _Reply(
+        return WebReply(
             303,
             headers=(
                 (b"location", b"/me"),
-                (b"set-cookie", _cookie(_FLOW, "", 0)),
+                (b"set-cookie", web_cookie(_FLOW, "", 0)),
                 (b"set-cookie", _session_header(result.cookie, max_age)),
             ),
         )
 
-    async def _logout(self, web: WebAuth, source: BrowserCookie, request: _Request) -> _Reply:
+    async def _logout(self, web: WebAuth, source: BrowserCookie, request: WebRequest) -> WebReply:
         if request.header(b"origin") != self._origin:
-            return _Reply.json(403, {"detail": "Forbidden"})
+            return WebReply.json(403, {"detail": "Forbidden"})
         try:
             if value := source.read(request):
                 await web.logout_async(value, scope="current")
         except ReauthRequired:
             pass  # The expired or rejected session may still be cleared locally.
         self._pop(request)
-        return _Reply(
+        return WebReply(
             204,
             headers=(
                 (b"set-cookie", _session_header("", 0)),
-                (b"set-cookie", _cookie(_FLOW, "", 0)),
+                (b"set-cookie", web_cookie(_FLOW, "", 0)),
             ),
         )
 
 
-def sakamoto_web(*, origin: str) -> WebLogin:
+def sakamoto_web(*, origin: str) -> "WebLogin | RelayLogin":
     """Build the default adapter from the existing web deployment settings."""
+    mode = os.environ.get("LEAP_WEB_MODE", "direct")
+    if mode == "relay":
+        from .relay import RelayLogin
+
+        return RelayLogin.from_env(origin=origin)
+    if mode != "direct":
+        from .errors import ConfigurationError
+
+        raise ConfigurationError("LEAP_WEB_MODE must be direct or relay")
     name = validate_setting(os.environ.get("APP_NAME"), "APP_NAME")
-    contact = validate_setting(os.environ.get("APP_CONTACT"), "APP_CONTACT")
+    contact = validate_setting(deployment_contact(), "APP_CONTACT")
     audience, callback = origin + _MANIFEST, origin + _CALLBACK
     tenant = os.environ.get("FEISHU_TENANT")
     if not tenant:

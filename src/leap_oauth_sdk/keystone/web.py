@@ -142,7 +142,13 @@ class KeystoneWeb:
         except httpx.HTTPError:
             raise Retryable("keystone_unavailable", "Login service unavailable") from None
         account = parse_profile(profile.content, self._client_id)
-        return User(self.authority, account.username, account.display_name, avatar=account.avatar)
+        return User(
+            self.authority,
+            account.username,
+            account.display_name,
+            avatar=account.avatar,
+            username=account.username,
+        )
 
     async def callback_async(
         self,

@@ -47,6 +47,7 @@ class User:
     email: str | None = None
     avatar: str | None = None
     department_path: tuple[str, ...] = field(default=(), kw_only=True, compare=False)
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
     @property
     def label(self) -> str:
@@ -56,6 +57,8 @@ class User:
     def __post_init__(self) -> None:
         validate_key(self.authority)
         validate_key(self.account)
+        if self.username is not None:
+            validate_key(self.username, "username")
 
 
 @dataclass(frozen=True, slots=True)

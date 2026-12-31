@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -21,6 +22,7 @@ from .tokens import AccessTokenVerifier, RegisteredClaimsPolicy
 
 NATIVE_TOKEN_VERSION = "sakamoto_feishu_access_token.v2"
 PERSON_KEY_PREFIX = "feishu:user_id:"
+_USERNAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 _PERSON_FIELDS = frozenset({"user_id", "union_id", "status", "name", "email"})
 _CHANNELS = frozenset({"feishu_oauth", "feishu_bot", "obo"})
 _PURPOSES = frozenset({"access", "entitlement_probe"})
@@ -117,6 +119,7 @@ class NativeIdentity:
     expires_at: int
     actor: Mapping[str, Any] | None = field(default=None, repr=False)
     raw_claims: Mapping[str, Any] = field(default_factory=lambda: {}, repr=False)
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
     @property
     def authorization_key(self) -> tuple[str, str]:
@@ -315,8 +318,12 @@ class NativeAccessTokenVerifier:
         max_ttl = 900 if channel == "feishu_oauth" and purpose == "access" else 300
         if expires_at <= issued_at or not_before >= expires_at or expires_at - issued_at > max_ttl:
             raise _invalid("lifetime")
+        # Only the verified v2 issuer may supply this binding. Display fields and
+        # nested actor claims are never account sources.
+        username = _username(claims["username"]) if "username" in claims else None
         return NativeIdentity(
             person_key=sub,
+            username=username,
             issuer=self.config.issuer,
             audience=self.config.audience,
             user_id=user_id,
@@ -365,13 +372,22 @@ def verify_native_access_token(
     ).verify(token)
 
 
+def _username(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 64 or not _USERNAME.fullmatch(value):
+        raise _invalid("username")
+    return value
+
+
 def grant_matches(subject_ref: str, bound_union_id: str | None, identity: NativeIdentity) -> bool:
     """Match inside the verifier's configured issuer namespace, never by actor or display."""
     try:
-        parse_person_key(subject_ref)
+        parse_person_key(identity.person_key)
     except ValueError:
         return False
-    return subject_ref == identity.person_key and (
+    matches = subject_ref == identity.person_key or (
+        identity.username is not None and subject_ref == identity.username
+    )
+    return matches and (
         bound_union_id is None or bool(bound_union_id) and bound_union_id == identity.union_id
     )
 
@@ -437,10 +453,12 @@ class DirectoryPerson:
     avatar_url: str | None
     department_path: tuple[DirectoryDepartment, ...]
     status: str
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "person_key": self.person_key,
+            **({"username": self.username} if self.username is not None else {}),
             "user_id": self.user_id,
             "union_id": self.union_id,
             "name": self.name,
@@ -457,6 +475,7 @@ class DirectoryPerson:
 class GrantPerson:
     person_key: str
     union_id: str | None
+    username: str | None = field(default=None, kw_only=True, compare=False)
     status: str = field(default="unknown", kw_only=True, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, str | None]:
@@ -650,7 +669,10 @@ class DirectoryClient:
         self, body: dict[str, Any] | None, params: dict[str, str] | None
     ) -> dict[str, Any]:
         options: dict[str, Any] = {
-            "headers": {"Authorization": "Bearer " + self._credential},
+            "headers": {
+                "Authorization": "Bearer " + self._credential,
+                "X-Leap-Directory-Fields": "username",
+            },
             "follow_redirects": False,
         }
         if body is not None:
@@ -740,10 +762,11 @@ def _profile(value: Any) -> DirectoryPerson:
     if not isinstance(value, dict):
         raise _directory_invalid()
     data = cast(dict[str, Any], value)
-    if frozenset(data) | {"department_path"} != expected:
+    if (frozenset(data) - {"username"}) | {"department_path"} != expected:
         raise _directory_invalid()
     try:
         user_id = parse_person_key(data.get("person_key"))
+        username = _username(data["username"]) if "username" in data else None
         if user_id != data.get("user_id") or data.get("status") not in (
             "active",
             "inactive",
@@ -785,6 +808,7 @@ def _profile(value: Any) -> DirectoryPerson:
         avatar_url,
         tuple(departments),
         cast(str, data["status"]),
+        username=username,
     )
 
 
@@ -804,7 +828,9 @@ def _resolved(payload: dict[str, Any], locator: dict[str, str]) -> DirectoryPers
 def _grant_person(person: DirectoryPerson) -> GrantPerson:
     if person.status == "inactive":
         raise Forbidden("native_person_inactive", "inactive person cannot receive a grant")
-    return GrantPerson(person.person_key, person.union_id, status=person.status)
+    return GrantPerson(
+        person.person_key, person.union_id, status=person.status, username=person.username
+    )
 
 
 def _batch_keys(person_keys: Sequence[str]) -> list[str]:

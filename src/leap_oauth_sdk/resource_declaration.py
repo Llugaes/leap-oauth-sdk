@@ -1,6 +1,7 @@
 """Static discovery for same-origin Sakamoto OAuth resource declarations."""
 
 import json
+import os
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, MutableMapping, Sequence
@@ -19,6 +20,20 @@ _URI_PATH = re.compile(r"(?:[a-zA-Z0-9/._~!$&'()+,;=:@-]|%[a-fA-F0-9]{2})*")
 
 type _Document = dict[str, str | list[str]]
 type _Message = MutableMapping[str, Any]
+
+
+def deployment_contact() -> str:
+    """Keep the original contact for deployments that already advertise it."""
+    if "APP_CONTACT" in os.environ:
+        return os.environ["APP_CONTACT"]
+    developer = os.environ.get("APP_DEVELOPER", "")
+    if not _valid_username(developer):
+        raise ConfigurationError("Expected APP_DEVELOPER or APP_CONTACT")
+    return "username:" + developer
+
+
+def _valid_username(value: str) -> bool:
+    return len(value) <= 64 and bool(re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", value))
 
 
 def https_url(value: object) -> tuple[str, str]:
@@ -99,10 +114,15 @@ class ResourceDeclaration:
         object.__setattr__(self, "resources", tuple(self.resources))
         object.__setattr__(self, "redirect_uris", tuple(self.redirect_uris))
         if not 1 <= len(self.contacts) <= 20 or any(
-            "@" not in contact or len(contact) > 320 or any(char.isspace() for char in contact)
+            (
+                "@" not in contact
+                and not (contact.startswith("username:") and _valid_username(contact[9:]))
+            )
+            or len(contact) > 320
+            or any(char.isspace() for char in contact)
             for contact in self.contacts
         ):
-            raise ConfigurationError("Expected one to 20 owner contact email addresses")
+            raise ConfigurationError("Expected one to 20 contact emails or username references")
         if not (self.resources or self.redirect_uris):
             raise ConfigurationError("Expected at least one resource or callback")
         if len(self.resources) > 4 or len(self.resources) != len(set(self.resources)):

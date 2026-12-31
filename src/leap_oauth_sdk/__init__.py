@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from .accounts import employee_account, employee_aliases
 from .app_access import AppAccess, ResourceEndpoint
 from .browser import (
     ROTATION_IN_PROGRESS,
@@ -59,6 +60,7 @@ from .principals import (
 from .profiles import complete_profile, complete_profiles, user_profile
 from .providers import BrowserCookie, KeystoneProvider, SakamotoProvider, StoredBrowser
 from .public_config import PublicConfig
+from .relay import RelayLogin
 from .resource import (
     DelegatedActor,
     EntitlementProbe,
@@ -82,7 +84,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.6.5"
+__version__ = "0.7.0"
 
 
 def static_dir() -> Path:
@@ -151,6 +153,7 @@ __all__ = [
     "PublicConfig",
     "ReauthRequired",
     "RegisteredClaimsPolicy",
+    "RelayLogin",
     "RequestProof",
     "Resource",
     "ResourceBrowserVerifier",
@@ -178,6 +181,8 @@ __all__ = [
     "complete_profile",
     "complete_profiles",
     "delegated_token",
+    "employee_account",
+    "employee_aliases",
     "for_app",
     "require_proof",
     "role_key",

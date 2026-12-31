@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
+from .accounts import employee_aliases
 from .employee import Request, User, check_permission
-from .errors import ConfigurationError, Forbidden, OAuthSDKError
+from .errors import ConfigurationError, Forbidden, OAuthSDKError, ReauthRequired
 from .existing import ExistingAccess
 from .facade import Auth, EmployeeActor
 from .keystone.middleware import ASGIApp
@@ -18,7 +19,7 @@ from .profiles import user_profile
 from .resource import DelegatedActor, Resource
 from .resource_declaration import https_url, metadata_path, serve_documents
 from .runtime import AppRuntime, Binding, Dispatch, for_app
-from .shared import SharedTrust, role_key
+from .shared import SharedTrust, role_keys
 
 
 @runtime_checkable
@@ -30,7 +31,12 @@ class _Entry(Protocol):
 
 @runtime_checkable
 class _ProfileEntry(Protocol):
-    async def current_user(self, request: Request) -> User: ...
+    async def current_user(self, request: Request) -> User | None: ...
+
+
+@runtime_checkable
+class _OwnerEntry(Protocol):
+    async def is_owner(self, request: Request) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -218,16 +224,29 @@ class AppAccess:
         if isinstance(entry, ResourceEndpoint):
             return await entry.auth.current_user(request)
         if isinstance(entry, _ProfileEntry):
-            return await entry.current_user(request)
+            user = await entry.current_user(request)
+            if user is None:
+                raise ReauthRequired("login_required", "Sign in through /login")
+            return user
         return user_profile(await entry.require_user(request))
+
+    async def is_central_owner(self, request: Request) -> bool:
+        """Opt in to a verified Owner decision for the current Web request."""
+        if self._kind != "web":
+            raise ConfigurationError("Expected a web login entry")
+        entry = self._select()
+        user = await entry.require_user(request)
+        if isinstance(entry, _OwnerEntry):
+            return await entry.is_owner(request)
+        return self._runtime.is_central_owner(user)
 
     def account_in(self, user: User, accounts: Collection[str]) -> bool:
         """Match scoped role keys. Only the original source owns legacy account strings."""
         if isinstance(accounts, str):
             raise ConfigurationError("Expected a collection of exact account keys")
         selection = self._runtime.snapshot()
-        return role_key(user) in accounts or (
-            selection.provider is None and user.account in accounts
+        return any(key in accounts for key in role_keys(user)) or (
+            selection.provider is None and any(key in accounts for key in employee_aliases(user))
         )
 
     async def require_delegated(self, request: Request) -> DelegatedActor:

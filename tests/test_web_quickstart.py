@@ -17,7 +17,7 @@ def test_new_web_integration_starts_login_without_prior_registration():
     for key in (
         "APP_ORIGIN",
         "APP_NAME",
-        "APP_CONTACT",
+        "APP_DEVELOPER",
         "AUTH_ISSUER",
         "FEISHU_TENANT",
         "COOKIE_SECRET",
@@ -35,3 +35,8 @@ def test_new_web_integration_starts_login_without_prior_registration():
         "consent_revision_conflict",
     ):
         assert code in verification
+    assert "APP_CONTACT" in setup
+    relay = readme.split("## 浏览器中转登录", 1)[1].split("\n## ", 1)[0]
+    for name in ("LEAP_WEB_MODE=relay", "APP_DEVELOPER", "LEAP_RELAY_STORE", "LEAP_RELAY_JWKS"):
+        assert f"export {name}" in relay
+    assert "relay_developer_confirmation_required" in relay and "/auth/callback" in relay

@@ -1,10 +1,12 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。Python `leap-oauth-sdk 0.6.5` 的 `AppAccess` 和 Provider 演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。Python `leap-oauth-sdk 0.7.0` 的 `AppAccess` 和 Provider 演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
 
 ## 只接网页登录
 
-先核对业务后端到签发端的换票和会话请求，以及签发端到业务的公开声明取件。办公网浏览器能访问两个站点只说明客户端可达。受管应用沿用原回调和受众，新增声明地址须单独验收。
+浏览器中转仅适用于网页登录。采用该模式时可复用同站 Python 登录入口，按照[中转流程](../README.md#浏览器中转登录)验收开发者确认、签名回调、跨副本防重放和过期时间。当前 Java 示例覆盖直连。
+
+直连先核对业务后端到签发端的换票和会话请求，以及签发端到业务的公开声明取件。办公网浏览器能访问两个站点只说明客户端可达。受管应用沿用原回调和受众，新增声明地址须单独验收。
 
 从部署配置固定 issuer 和飞书租户，按[网页示例](../README.md#新业务接入网页登录)在业务站点发布公开的 HTTPS 声明。以声明 URL 同时作为 client_id、audience 和 resource，回调与声明逐字匹配，使用授权码和 PKCE S256。首次从业务发起授权时，Sakamoto 读取声明并自动登记。
 
@@ -12,10 +14,10 @@
 
 ## 从零接 API、MCP 或 OBO 目标
 
-1. 固定可信 issuer、飞书租户及业务 HTTPS 源。在 `/.well-known/sakamoto-client.json` 声明同源 `client_id`、名称、在职负责人邮箱、精确 `resources`，纯资源端填写 `redirect_uris: []`。首次登记自动建立 `feishu_native_v2`。
+1. 固定可信 issuer、飞书租户及业务 HTTPS 源。在 `/.well-known/sakamoto-client.json` 声明同源 `client_id`、名称、在职负责人 `username:alice.dev` 或原邮箱、精确 `resources`，纯资源端填写 `redirect_uris: []`。首次登记自动建立 `feishu_native_v2`。
 2. 每个资源提供 RFC 9728 发现文档。将 `/.well-known/oauth-protected-resource` 插入源和原路径之间，根资源省略后缀，其他路径包括尾部斜杠和编码须保留。返回精确 `resource` 与 `authorization_servers: [issuer]`。无票返回带 `resource_metadata` 的 401 Bearer challenge。
 3. API 员工客户端或 MCP Host 使用 DCR 和 PKCE S256，授权请求的 `resource` 为完整 API/MCP URL。OBO 由已有 Bot 使用自己的签发凭据和 Bot 本入口签出的原生员工源票调用 `/api/v2/feishu/token/exchange`，请求精确目标受众和 `purpose=access`。首次成功授权或换票后再按 `?resource=` 读签发端资源元数据。
-4. 用 JWT/JWKS 库及下方合同验证签名、精确 audience、企业、用途与来源。OAuth 员工入口要求本人，OBO 入口检查已验证代理及其来源。将已验证的 `(authority, person_key)` 交给业务权限代码，缺少本地授权返回 403。审计记录已验证的人及真实代理。已有机器身份沿用独立的既有登记与验票入口。
+4. 用 JWT/JWKS 库及下方合同验证签名、精确 audience、企业、用途与来源。OAuth 员工入口要求本人，OBO 入口检查已验证代理及其来源。按 `(authority, username)` 定位业务权限。兼容同源原 `person_key`，仅接受签名或已复核目录中的 username，缺少本地授权返回 403。审计记录已验证的人及真实代理。已有机器身份沿用独立的既有登记与验票入口。
 
 可直接对照 [Python 资源端和 Bot 调用示例](../README.md#从零发布-apimcp-或-bot-委托资源) 的公开文档和请求。切换测试签发方时固定业务路由和数据权限，按 `(authority, account)` 区分不同来源的同名账号，验证旧票、错误代理与过期回调被拒绝。
 

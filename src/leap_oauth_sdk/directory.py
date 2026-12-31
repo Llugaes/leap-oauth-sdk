@@ -121,6 +121,7 @@ class GrantTarget:
     account: str
     binding: str | None = field(default=None, repr=False)
     status: str = field(default="unknown", kw_only=True, compare=False, repr=False)
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
     def __post_init__(self) -> None:
         validate_key(self.authority, "authority")
@@ -128,6 +129,8 @@ class GrantTarget:
         if self.binding is not None:
             validate_key(self.binding, "binding")
         validate_key(self.status, "status")
+        if self.username is not None:
+            validate_key(self.username, "username")
 
     def require_match(
         self,
@@ -201,6 +204,7 @@ class SakamotoDirectory:
                 authority=self._authority,
                 account=grant.person_key,
                 binding=grant.union_id,
+                username=getattr(grant, "username", None),
                 status=raw_status,
             )
         except ValueError as exc:
@@ -225,6 +229,7 @@ def _candidate(authority: str, person: DirectoryPerson) -> Candidate:
         user = User(
             authority=authority,
             account=person.person_key,
+            username=person.username,
             display_name=person.name,
             email=person.email,
             avatar=person.avatar_url,

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .directory import Candidate
-from .employee import validate_key
+from .employee import User, validate_key
+from .shared import role_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,6 +15,68 @@ class AccountMatch:
     previous: str
     replacement: str | None
     status: Literal["matched", "missing", "ambiguous", "inactive", "unverified_email"]
+
+
+@dataclass(frozen=True, slots=True)
+class EmployeeMigration:
+    """One exact account and its corresponding scoped role fingerprint."""
+
+    previous: str
+    previous_role_key: str
+    replacement: str | None
+    replacement_role_key: str | None
+    status: Literal["matched", "missing", "ambiguous", "inactive", "unverified_username"]
+
+
+def plan_employee_migration(
+    accounts: Iterable[str], *, authority: str, directory: Iterable[Candidate]
+) -> tuple[EmployeeMigration, ...]:
+    """Plan a same-authority migration using a complete trusted directory snapshot.
+
+    Match the historical account exactly. A destination already held by another
+    row or grant needs review. Both keys are included for idempotent updates of
+    account-indexed grants and fingerprint-indexed roles in one transaction.
+    """
+    validate_key(authority, "authority")
+    if isinstance(accounts, str):
+        raise ValueError("Expected a collection of exact account keys")
+    keys = dict.fromkeys(validate_key(key) for key in accounts)
+    rows = tuple(directory)
+    if any(row.user.authority != authority for row in rows):
+        raise ValueError("Unexpected directory authority")
+    by_account = {row.user.account: row for row in rows}
+    by_username = {row.user.username: row for row in rows if row.user.username is not None}
+    historical = Counter(row.user.account for row in rows)
+    destinations = Counter(
+        row.user.username.casefold() for row in rows if row.user.username is not None
+    )
+    occupied = {key.casefold() for key in (*keys, *by_account)}
+
+    def match(key: str) -> EmployeeMigration:
+        digest = role_key(User(authority, key))
+        row = by_account.get(key) or by_username.get(key)
+        if row is None:
+            return EmployeeMigration(key, digest, None, None, "missing")
+        target = row.user.username
+        if historical[row.user.account] != 1 or (
+            key in by_username and by_username[key] is not row
+        ):
+            return EmployeeMigration(key, digest, None, None, "ambiguous")
+        if row.status != "active":
+            return EmployeeMigration(key, digest, None, None, "inactive")
+        if target is None:
+            return EmployeeMigration(key, digest, None, None, "unverified_username")
+        if (
+            destinations[target.casefold()] != 1
+            or key != target
+            and target.casefold() in occupied
+            or key != row.user.account
+            and row.user.account in keys
+        ):
+            return EmployeeMigration(key, digest, None, None, "ambiguous")
+        return EmployeeMigration(key, digest, target, role_key(User(authority, target)), "matched")
+
+    return tuple(match(key) for key in keys)
 
 
 def _mailbox(row: Candidate) -> str | None:

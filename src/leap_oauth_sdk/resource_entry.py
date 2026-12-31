@@ -54,6 +54,7 @@ def _proof(credential: ResourceCredential) -> VerifiedResource:
             credential.audience,
             credential.expires_at,
             credential.has_owner_probe(),
+            username=user.username,
         )
     else:
         actor = ServiceActor(

@@ -19,7 +19,7 @@ from .employee import User
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .native import NativeIdentity
 from .runtime import AppRuntime
-from .shared import role_key
+from .shared import role_keys
 from .web_entry import BrowserCredentials
 
 SAKAMOTO_CONTRACTS = frozenset({"principal_v1", "feishu_native_v2"})
@@ -236,6 +236,7 @@ class ClientIdentity:
     owner_check: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     audience: str | None = None
     purpose: str = "access"
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
     def require(self, *, audience: str, browser: bool, default_selected: bool) -> None:
         if (
@@ -299,7 +300,7 @@ def client_owner_check(
     if selection.provider is None:
         return None
     try:
-        digest = role_key(User(authority, identity.subject_id))
+        digests = role_keys(User(authority, identity.subject_id, username=identity.username))
     except ValueError:
         return None
 
@@ -311,7 +312,7 @@ def client_owner_check(
                 identity.require(audience=audience, browser=False, default_selected=False)
             except OAuthSDKError:
                 return False
-            return runtime.is_central_owner_key(digest)
+            return any(runtime.is_central_owner_key(key) for key in digests)
 
     return check
 
@@ -332,6 +333,7 @@ def verify_portable_browser_session(
         session.audience != audience
         or session.client_id != client_id
         or proof.subject_id != session.user.account
+        or proof.username != session.user.username
         or proof.browser_session_id != session.session_id
         or proof.client_id != session.client_id
         or proof.expires_at != session.expires_at
@@ -614,6 +616,7 @@ def _native_root_error(exc: Exception) -> str:
             "native_token_invalid_client_id",
             "native_token_invalid_name",
             "native_token_invalid_email",
+            "native_token_invalid_username",
         }:
             return "root_token_format_invalid"
         current = current.__cause__
@@ -659,6 +662,7 @@ def verify_device_response(
     else:
         raise AssertionError("device certificate validation did not finish")
     renewal = _object(payload.get("root_session"))
+    person = _object(payload.get("person"))
     if identity.source.get("channel") != "feishu_oauth":
         cause = "root_response_channel_mismatch"
     elif (
@@ -667,6 +671,8 @@ def verify_device_response(
         cause = "root_response_expiry_mismatch"
     elif renewal.get("client_id") != identity.client_id:
         cause = "root_response_client_mismatch"
+    elif "username" in person and person["username"] != identity.username:
+        cause = "root_response_username_mismatch"
     else:
         return
     raise ReauthRequired(

@@ -216,6 +216,7 @@ class EntitlementProbe(ResourceActor):
     audience: str
     expires_at: int
     platform_owner_probe: bool = False
+    username: str | None = field(default=None, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -299,6 +300,7 @@ class SakamotoResourceProvider:
                     identity.audience,
                     expires_at,
                     probe.is_platform_owner_probe(identity),
+                    username=identity.username,
                 ),
                 identity,
             )

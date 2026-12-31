@@ -45,7 +45,11 @@ class KeystoneProvider:
         identity = self._gateway.require_user(request.scope.get("headers", ()))
         try:
             user = User(
-                self.authority, identity.username, identity.display_name, avatar=identity.avatar
+                self.authority,
+                identity.username,
+                identity.display_name,
+                avatar=identity.avatar,
+                username=identity.username,
             )
         except ValueError as exc:
             raise InvalidResponse("keystone_account_invalid", "Invalid gateway account") from exc
@@ -137,7 +141,13 @@ class StoredBrowser:
 
 def native_user(authority: str, identity: NativeIdentity) -> User:
     try:
-        return User(authority, identity.person_key, identity.display.name, identity.display.email)
+        return User(
+            authority,
+            identity.person_key,
+            identity.display.name,
+            identity.display.email,
+            username=identity.username,
+        )
     except ValueError as exc:
         raise InvalidResponse("employee_account_invalid", "Invalid employee account") from exc
 

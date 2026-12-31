@@ -29,7 +29,15 @@ from .native import (
     valid_user_id,
 )
 from .public_config import PublicConfig, Schedule
-from .shared import RolePolicyV2, Roles, SharedState, SharedTrust, resolve_roles, role_key
+from .shared import (
+    RolePolicyV2,
+    Roles,
+    SharedState,
+    SharedTrust,
+    resolve_roles,
+    role_key,
+    role_keys,
+)
 
 _LOG = logging.getLogger(__name__)
 _NAME = re.compile(r"[a-z][a-z0-9._-]{0,79}")
@@ -274,7 +282,7 @@ class AppRuntime:
 
     def is_central_owner(self, user: User, *, platform_owner: bool = False) -> bool:
         """Check central Owner membership for an already authenticated employee."""
-        listed = self.is_central_owner_key(role_key(user))
+        listed = any(self.is_central_owner_key(key) for key in role_keys(user))
         if self._shared and self._shared.trust.central_owners:
             return listed
         return listed or platform_owner is True
@@ -423,13 +431,15 @@ class AppRuntime:
 
     def _native_roster_owner(self, identity: NativeIdentity) -> bool:
         authority = f"{identity.issuer.rstrip('/')}/feishu/{identity.feishu_tenant}"
-        if self.is_central_owner(User(authority, identity.person_key)):
+        if self.is_central_owner(User(authority, identity.person_key, username=identity.username)):
             return True
         trust = self._shared.trust if self._shared else None
         return bool(
             trust
             and trust.single_tenant_authority == authority
-            and self.is_central_owner(User(identity.issuer, identity.person_key))
+            and self.is_central_owner(
+                User(identity.issuer, identity.person_key, username=identity.username)
+            )
         )
 
     @staticmethod
@@ -451,6 +461,7 @@ class AppRuntime:
             and identity.feishu_tenant
             and identity.feishu_tenant == claims.get("feishu_tenant")
             and identity.person_key == claims.get("sub")
+            and identity.username == claims.get("username")
             and identity.status in {"active", "unknown"}
             and isinstance(claims.get("person"), dict)
             and claims["person"].get("user_id") == identity.user_id

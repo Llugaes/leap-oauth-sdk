@@ -4,7 +4,7 @@ import os
 
 from fastapi import FastAPI, Request
 
-from leap_oauth_sdk import AppAccess, Forbidden, OAuthSDKError
+from leap_oauth_sdk import AppAccess, Forbidden, OAuthSDKError, employee_account
 
 
 def create_app():
@@ -16,7 +16,7 @@ def create_app():
     @api.get("/me")
     async def me(request: Request) -> dict[str, str | None]:
         user = await login.current_user(request)
-        return {"account": user.account, "name": user.display_name, "email": user.email}
+        return {"account": employee_account(user), "name": user.display_name, "email": user.email}
 
     @api.get("/orders")
     async def orders(request: Request):
