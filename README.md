@@ -39,7 +39,11 @@ python -m pip install "leap-oauth-sdk==0.6.5"
 
 ## 新业务接入网页登录
 
-**员工从业务发起首次登录，默认 Provider 提供声明，Sakamoto 自动登记。** 无需先登录管理站、提交登记请求或等管理员创建客户端。首次授权时，Sakamoto 读取声明，校验负责人和回调，再建立应用和 `feishu_native_v2` 签发配置。员工按提示确认授权。业务自己管理权限，也可以选择采用[中央 Owner](#中央名单与业务授权)。
+**先确认两个方向的网络。** 业务后端需要访问 Sakamoto 换票、检查会话和续期。Sakamoto 还要从签发服务所在网络匿名读取业务声明。默认取件要求域名全部解析到允许的公网地址。办公网浏览器能打开两个站点，只能证明该浏览器可达。
+
+满足上述条件后，从业务发起首次登录。默认 Provider 提供声明，Sakamoto 核验负责人和回调，自动登记应用并建立 `feishu_native_v2` 签发配置。员工按提示确认授权。业务自己管理权限，也可以选择采用[中央 Owner](#中央名单与业务授权)。
+
+已有受管网页沿用原客户端、回调和受众。短名资源或旧会话登录成功只验证原绑定。准备改为 `AppAccess.web` 时，单独验证新声明地址和对应的首次登录。
 
 ### 1. 一次启动声明和登录
 
@@ -71,7 +75,12 @@ python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
 }
 ```
 
-纯网页的 `client_id`、`audience` 和 `resource` 都用声明文件的完整地址，回调必须同源并逐字匹配。`contacts` 用于识别负责人，首次登录的员工可以是其他人。若出现 `manifest_timeout`，从签发服务侧检查 DNS、公网连通性、TLS、重定向和登录拦截，修复后重试业务登录。管理站也要从同一网络读取声明。
+纯网页的 `client_id`、`audience` 和 `resource` 都用声明文件的完整地址，回调必须同源并逐字匹配。`contacts` 用于识别负责人，首次登录的员工可以是其他人。首次登记失败时检查签发端返回的错误码。
+
+- `manifest_dns_failed` 表示签发端无法解析域名。`manifest_dns_not_public` 表示默认取件遇到非公网地址。仅内网可见时同签发方维护人核对已支持的接入方式。手工提交同一地址也要从签发端取件。
+- `manifest_timeout` 或 `manifest_connection_failed` 需要从签发服务侧检查网络和 TLS。匿名读取应直接返回 200 JSON，避免重定向和登录拦截。
+- `manifest_owner_required` 表示首次登记时未能确认有效负责人。检查 `APP_CONTACT` 和 `contacts`，确认邮箱在飞书能唯一匹配到在职负责人。遇到 `native_owner_directory_unavailable` 时，请签发方维护人检查目录服务，恢复后重试。
+- `consent_revision_conflict` 表示授权页对应的登记版本已经变化。核对各实例返回的声明、审核状态和签发端版本，确认后从业务重新发起登录。
 
 ### 2. 从业务发起首次登录
 
@@ -465,7 +474,7 @@ export APP_READERS='feishu:user_id:ExampleReader'
 python -m uvicorn resource_servers:create_api --factory --host 127.0.0.1 --port 8000 --no-access-log
 ~~~
 
-FastAPI、Uvicorn 和 MCP 只用于示例。纯 HTTP 示例可省去 `mcp`。从仓库或源码包根目录运行时，模块名改为 `examples.resource_servers`。用已有 HTTPS 入口保留公开 Host 和请求原始路径。使用单个 `AppAccess` 入口时默认 Provider 已提供声明与发现文档。业务只需选择入口并授权。
+FastAPI、Uvicorn 和 MCP 只用于示例。纯 HTTP 示例可省去 `mcp`。从仓库或源码包根目录运行时，模块名改为 `examples.resource_servers`。用已有 HTTPS 入口保留公开 Host 和请求原始路径。签发端需要能匿名读取业务声明和每个目标的资源发现文档。使用单个 `AppAccess` 入口时默认 Provider 已提供声明与发现文档。业务只需选择入口并授权。
 
 ~~~python
 from leap_oauth_sdk import AppAccess, delegated_token

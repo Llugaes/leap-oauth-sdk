@@ -24,4 +24,14 @@ def test_new_web_integration_starts_login_without_prior_registration():
     ):
         assert f"export {key}=" in setup
     assert verification.index("`/login`") < verification.index("/api/identity/resources/metadata")
-    assert "manifest_timeout" in verification
+    assert "签发服务所在网络" in setup and "已有受管网页" in setup
+    for code in (
+        "manifest_timeout",
+        "manifest_dns_failed",
+        "manifest_dns_not_public",
+        "manifest_connection_failed",
+        "manifest_owner_required",
+        "native_owner_directory_unavailable",
+        "consent_revision_conflict",
+    ):
+        assert code in verification
