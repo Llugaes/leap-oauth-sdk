@@ -110,6 +110,23 @@ async def test_only_one_worker_accepts_a_login_even_with_two_signed_responses(se
         assert (await winner.get("/me", headers=NAVIGATE)).status_code == 401
 
 
+async def test_relay_allows_small_issuer_clock_drift_but_not_expired_or_early_proof(settings):
+    key, options = settings
+    async with site(options) as client:
+        claims = await begin(client)
+        now = int(time.time())
+        for invalid in (
+            {"iat": now + 60, "exp": now + 90},
+            {"iat": now - 30, "exp": now - 1, "session_exp": now + 60},
+            {"nbf": now + 3},
+        ):
+            assert (await submit(client, key, {**claims, **invalid})).status_code == 403
+
+        claims.update(iat=now + 3, exp=now + 48, session_exp=now + 303)
+        assert (await submit(client, key, claims)).status_code == 303
+        assert (await client.get("/me")).json()["expiry"] <= int(time.time()) + 300
+
+
 async def test_expiry_and_owner_changes_require_fresh_proof(settings, monkeypatch):
     key, options = settings
     async with site(options) as client:

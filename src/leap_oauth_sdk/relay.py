@@ -198,6 +198,7 @@ class RelayLogin:
             algorithms=[key.algorithm_name],
             issuer=self.issuer,
             audience=self.client_id,
+            leeway=5,
             options={
                 "strict_aud": True,
                 "require": [
@@ -212,8 +213,11 @@ class RelayLogin:
                 ],
             },
         )
+        # Only iat may be slightly ahead. Preserve strict expiry and not-before times.
+        now = int(time.time())
         if (
             any(type(claims[field]) is not int for field in ("iat", "exp", "session_exp"))
+            or not claims.get("nbf", 0) <= now < claims["exp"]
             or not claims["iat"] < claims["exp"] <= claims["iat"] + 60
             or not claims["exp"] <= claims["session_exp"] <= claims["iat"] + _SESSION_TTL
             or claims["tenant"] != self.tenant
@@ -229,6 +233,7 @@ class RelayLogin:
         parse_person_key(claims["sub"])
         if claims.get("binding") is not None:
             validate_key(claims["binding"], "binding")
+        claims["session_exp"] = min(claims["session_exp"], now + _SESSION_TTL)
         return claims
 
     async def _callback(self, request: WebRequest, receive: Receive) -> WebReply:
