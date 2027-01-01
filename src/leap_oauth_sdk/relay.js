@@ -33,7 +33,7 @@
     });
   }
 
-  function exchange(peer, issuer, form, receive) {
+  function exchange(peer, issuer, form, receive, deadline = Date.now() + 300000) {
     return new Promise((resolve, reject) => {
       let busy = false;
       let settled = false;
@@ -46,7 +46,6 @@
         if (error) reject(error);
         else resolve(response);
       };
-      const deadline = Date.now() + 300000;
       const timer = setInterval(() => {
         if (!busy && (Date.now() >= deadline || peer.popup.closed)) {
           done(new Error("确认已取消或过期，请重试"));
@@ -74,16 +73,41 @@
   function login(form) {
     const note = document.querySelector('[role="status"]');
     const button = form.querySelector("button");
+    const deadline = performance.timeOrigin + Number(form.dataset.ttl || 300) * 1000;
+    const label = button.textContent;
+    let active = null;
+    const showExpired = () => {
+      button.textContent = "重新开始登录";
+      note.dataset.error = "";
+      note.textContent = "本次登录已过期，请重新开始。";
+    };
+    const expiry = setTimeout(showExpired, Math.max(0, deadline - Date.now()));
     button.disabled = false;
     form.onsubmit = async event => {
       event.preventDefault();
-      button.disabled = true;
+      if (Date.now() >= deadline) {
+        window.location.reload();
+        return;
+      }
+      if (active) {
+        if (!active.closed) active.focus();
+        return;
+      }
       try {
-        const peer = openWindow() || await askToOpen();
-        note.textContent = "请在公司登录窗口中继续";
+        const peer = openWindow();
+        if (!peer) throw new Error("浏览器拦截了登录窗口。请允许本站弹窗后重试。");
+        active = peer.popup;
+        button.textContent = "返回公司登录窗口";
+        button.setAttribute("aria-busy", "true");
+        delete note.dataset.error;
+        note.textContent = "请保留本页，在公司登录窗口中继续。完成后自动返回。";
         const proof = await exchange(peer, new URL(form.action).origin, form, message => {
           if (message?.type === "login" && typeof message.assertion === "string") return message.assertion;
-        });
+        }, deadline);
+        clearTimeout(expiry);
+        button.disabled = true;
+        button.textContent = "正在返回站点";
+        note.textContent = "验证完成，正在登录。";
         form.action = "/auth/callback";
         form.target = "_self";
         const input = form.querySelector("input");
@@ -91,8 +115,13 @@
         input.value = proof;
         form.submit();
       } catch (error) {
+        active = null;
         button.disabled = false;
+        button.removeAttribute("aria-busy");
+        button.textContent = label;
+        note.dataset.error = "";
         note.textContent = error.message;
+        if (Date.now() >= deadline) showExpired();
       }
     };
   }

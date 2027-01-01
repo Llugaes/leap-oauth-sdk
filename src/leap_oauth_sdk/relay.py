@@ -11,8 +11,10 @@ import re
 import secrets
 import time
 from collections.abc import Mapping, MutableMapping
+from functools import cache
 from pathlib import Path
-from typing import Any
+from string import Template
+from typing import Any, TypedDict
 from urllib.parse import parse_qs
 
 import jwt
@@ -78,7 +80,135 @@ async def _read_assertion(receive: Receive) -> str:
     return form["assertion"][0]
 
 
-class RelayLogin:
+@cache
+def _login_page() -> Template:
+    return Template(Path(__file__).with_name("relay_login.html").read_text("utf-8"))
+
+
+def _login_error(request: WebRequest, status: int, code: str) -> WebReply:
+    if request.scope["path"] != "/auth/callback" or b"text/html" not in (
+        request.header(b"accept") or b""
+    ):
+        return WebReply.json(status, {"error": code})
+    nonce = secrets.token_urlsafe(18)
+    message = (
+        "登录服务暂时不可用，请稍后重试。"
+        if status == 503
+        else "登录请求已过期或无法验证。请在同一个浏览器中重新登录。"
+    )
+    page = _login_page().substitute(
+        title="登录未完成",
+        content=(
+            f'<p class="address">{message}</p><a href="/login">重新登录</a>'
+            f'<p class="notice">错误代码 <code>{html.escape(code)}</code></p>'
+        ),
+        nonce=nonce,
+        scripts="",
+    )
+    policy = (
+        f"default-src 'none'; style-src 'nonce-{nonce}'; form-action 'none'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    )
+    return WebReply(
+        status,
+        page.encode(),
+        (
+            (b"content-type", b"text/html; charset=utf-8"),
+            (b"content-security-policy", policy.encode()),
+        ),
+    )
+
+
+class _DeploymentSettings(TypedDict):
+    origin: str
+    allow_http: bool
+    issuer: str
+    tenant: str
+    developer: str
+    secret: str
+
+
+def _setting(name: str) -> str:
+    return validate_setting(os.environ.get(name), name)
+
+
+def _deployment_settings(origin: str) -> _DeploymentSettings:
+    return _DeploymentSettings(
+        origin=origin,
+        allow_http=os.environ.get("LEAP_RELAY_ALLOW_HTTP") == "1",
+        issuer=_setting("AUTH_ISSUER").rstrip("/"),
+        tenant=_setting("FEISHU_TENANT"),
+        developer=_setting("APP_DEVELOPER"),
+        secret=_setting("COOKIE_SECRET"),
+    )
+
+
+class _Deployment:
+    """The same deployment identity at release time and in the running service."""
+
+    def __init__(
+        self,
+        *,
+        origin: str,
+        issuer: str,
+        tenant: str,
+        developer: str,
+        secret: str,
+        allow_http: bool,
+    ) -> None:
+        self.http = origin.startswith("http://") and allow_http is True
+        canonical = "https://" + origin[7:] if self.http else origin
+        if https_url(canonical)[1] or https_url(issuer)[1] or canonical == issuer:
+            raise ConfigurationError("Expected distinct HTTPS origins")
+        if not _NAME.fullmatch(developer) or len(developer) > 64:
+            raise ConfigurationError("APP_DEVELOPER must be an exact company username")
+        self.origin = origin
+        self.issuer = issuer
+        self.tenant = validate_setting(tenant, "FEISHU_TENANT")
+        self.developer = developer
+        context = "\0".join(("leap.web.relay.v1", issuer, origin, tenant, developer))
+        self._cipher = CookieCipher(secret, context=context)
+        self._flow_cipher = CookieCipher(secret, context="flow\0" + context)
+        self._key = Ed25519PrivateKey.from_private_bytes(
+            HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=None,
+                info=("request\0" + context).encode(),
+            ).derive(secret.encode())
+        )
+        public = self._key.public_key().public_bytes_raw()
+        self.client_id = "leap-web:" + base64url_encode(public).decode("ascii")
+        self._box = RelayBox(secret, context) if self.http else None
+
+    @property
+    def action_box(self) -> RelayBox:
+        if self._box is None:
+            raise ConfigurationError("Enable an office HTTP deployment to use its secure window")
+        return self._box
+
+    @property
+    def activation_code(self) -> str:
+        """Verify the first deployment from its trusted console, never from its HTTP page."""
+        return digest([self.client_id, self.origin, self.action_box.public])[:16]
+
+
+def deployment_fingerprint(origin: str | None = None) -> str:
+    """Return the HTTP deployment's fingerprint without touching login storage."""
+    configured = os.environ.get("APP_ORIGIN")
+    if origin is not None and configured and origin != configured:
+        raise ConfigurationError("--origin 与 APP_ORIGIN 不一致，请核对部署地址")
+    origin = origin if origin is not None else configured
+    if not origin or not origin.startswith("http://"):
+        raise ConfigurationError(
+            "仅 HTTP 中转首次登记需要指纹，请用 APP_ORIGIN 或 --origin 指定 http://主机名"
+        )
+    if os.environ.get("LEAP_WEB_MODE") != "relay" or os.environ.get("LEAP_RELAY_ALLOW_HTTP") != "1":
+        raise ConfigurationError("仅适用于 LEAP_WEB_MODE=relay 且 LEAP_RELAY_ALLOW_HTTP=1 的部署")
+    return _Deployment(**_deployment_settings(origin)).activation_code
+
+
+class RelayLogin(_Deployment):
     """One deployment. HTTP requires explicit activation and an HTTPS issuer."""
 
     def __init__(
@@ -94,54 +224,27 @@ class RelayLogin:
         success_path: str = "/me",
         allow_http: bool = False,
     ) -> None:
-        self.http = origin.startswith("http://") and allow_http is True
-        canonical = "https://" + origin[7:] if self.http else origin
-        if https_url(canonical)[1] or https_url(issuer)[1] or canonical == issuer:
-            raise ConfigurationError("Expected distinct HTTPS origins")
+        super().__init__(
+            origin=origin,
+            issuer=issuer,
+            tenant=tenant,
+            developer=developer,
+            secret=secret,
+            allow_http=allow_http,
+        )
         if (
             not re.fullmatch(r"/(?!/)[a-zA-Z0-9_./~-]*", success_path)
             or success_path in {"/login", "/auth/callback", "/logout"}
             or any(part in {".", ".."} for part in success_path.split("/"))
         ):
             raise ConfigurationError("Expected a fixed local path after login")
-        if not _NAME.fullmatch(developer) or len(developer) > 64:
-            raise ConfigurationError("APP_DEVELOPER must be an exact company username")
-        self.origin = origin
-        self.issuer = issuer
-        self.tenant = validate_setting(tenant, "FEISHU_TENANT")
-        self.developer = developer
         self.success_path = success_path
         self._keys = _read_keys(jwks)
-        context = "\0".join(("leap.web.relay.v1", issuer, origin, tenant, developer))
-        self._cipher = CookieCipher(secret, context=context)
-        self._flow_cipher = CookieCipher(secret, context="flow\0" + context)
-        self._key = Ed25519PrivateKey.from_private_bytes(
-            HKDF(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=None,
-                info=("request\0" + context).encode(),
-            ).derive(secret.encode())
-        )
-        public = self._key.public_key().public_bytes_raw()
-        self.client_id = "leap-web:" + base64url_encode(public).decode("ascii")
-        self._box = RelayBox(secret, context) if self.http else None
         self._store = RelayStore(store)
         prefix = "leap-office-" + digest(origin)[:12] + "-" if self.http else "__Host-leap-relay-"
         self._flow, self._resume, self._sid = (
             prefix + part for part in ("flow", "resume", "session")
         )
-
-    @property
-    def action_box(self) -> RelayBox:
-        if self._box is None:
-            raise ConfigurationError("Enable an office HTTP deployment to use its secure window")
-        return self._box
-
-    @property
-    def activation_code(self) -> str:
-        """Verify the first deployment from its trusted console, never from its HTTP page."""
-        return digest([self.client_id, self.origin, self.action_box.public])[:16]
 
     def _cookie(self, name: str, value: str, seconds: int) -> bytes:
         if self.http:
@@ -311,19 +414,11 @@ class RelayLogin:
         success_path: str = "/me",
         store: str | None = None,
     ) -> RelayLogin:
-        def setting(name: str) -> str:
-            return validate_setting(os.environ.get(name), name)
-
         return cls(
-            origin=origin,
-            allow_http=os.environ.get("LEAP_RELAY_ALLOW_HTTP") == "1",
+            **_deployment_settings(origin),
             success_path=success_path,
-            issuer=setting("AUTH_ISSUER").rstrip("/"),
-            tenant=setting("FEISHU_TENANT"),
-            developer=setting("APP_DEVELOPER"),
-            secret=setting("COOKIE_SECRET"),
-            jwks=setting("LEAP_RELAY_JWKS"),
-            store=store or setting("LEAP_RELAY_STORE"),
+            jwks=_setting("LEAP_RELAY_JWKS"),
+            store=store or _setting("LEAP_RELAY_STORE"),
         )
 
     def _start(self) -> WebReply:
@@ -347,34 +442,38 @@ class RelayLogin:
             headers={"typ": "leap-web-request+jwt"},
         )
         script = secrets.token_urlsafe(18)
-        page = (
-            '<!doctype html><html><meta charset="utf-8"><title>Sign in</title>'
-            f'<form action="{html.escape(self.issuer)}/api/identity/relay/start" method="post">'
+        issuer = html.escape(self.issuer)
+        content = (
+            f'<p class="address">{issuer}</p>'
+            f'<form method="post" action="{issuer}/api/identity/relay/start" '
+            f'data-ttl="{_FLOW_TTL}">'
             f'<input type="hidden" name="request" value="{signed}">'
-            "<noscript><button>Continue</button></noscript></form>"
-            f'<script nonce="{script}">document.forms[0].submit()</script></html>'
-        )
-        policy = (
-            f"default-src 'none'; form-action {self.issuer}; script-src 'nonce-{script}'; "
-            "base-uri 'none'; frame-ancestors 'none'"
         )
         if self.http:
-            page = (
-                '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                "<title>员工登录</title><main><h1>登录内网站点</h1>"
-                "<p>本站使用 HTTP。请只在公司 HTTPS 窗口中输入凭据或领取密钥。</p>"
-                f'<form method="post" action="{self.issuer}/api/identity/relay/start">'
-                f'<input type="hidden" name="request" value="{signed}">'
+            title = "登录内网站点"
+            content += (
                 '<button type="submit" disabled>使用公司账号登录</button></form>'
-                '<p role="status"></p></main>'
+                '<p role="status">将打开公司登录窗口，完成后自动返回。</p>'
+                "<noscript><p>请启用 JavaScript 后刷新页面。</p></noscript>"
+                '<p class="notice">本站使用 HTTP。请核对新窗口的 HTTPS 地址，'
+                "仅在新窗口输入凭据或领取密钥。</p>"
+            )
+            scripts = (
                 '<script src="/auth/relay.js"></script>'
-                f'<script nonce="{script}">LeapRelay.login(document.forms[0])</script></html>'
+                f'<script nonce="{script}">LeapRelay.login(document.forms[0])</script>'
             )
-            policy = (
-                f"default-src 'none'; form-action {self.issuer} 'self'; "
-                f"script-src 'self' 'nonce-{script}'; base-uri 'none'; frame-ancestors 'none'"
-            )
+        else:
+            title = "正在前往公司登录"
+            content += "<noscript><button>继续登录</button></noscript></form>"
+            scripts = f'<script nonce="{script}">document.forms[0].submit()</script>'
+        page = _login_page().substitute(nonce=script, title=title, content=content, scripts=scripts)
+        actions = self.issuer + (" 'self'" if self.http else "")
+        local = "'self' " if self.http else ""
+        policy = (
+            f"default-src 'none'; form-action {actions}; "
+            f"script-src {local}'nonce-{script}'; style-src 'nonce-{script}'; "
+            "base-uri 'none'; frame-ancestors 'none'"
+        )
         flow = self._flow_cipher.encrypt({"binding": binding, "exp": now + _FLOW_TTL})
         return WebReply(
             200,
@@ -607,7 +706,7 @@ class RelayLogin:
                     raise ValueError
                 reply = await self._reply(request, receive)
             except Retryable:
-                reply = WebReply.json(503, {"error": "relay_store_unavailable"})
+                reply = _login_error(request, 503, "relay_store_unavailable")
             except (
                 InvalidTag,
                 jwt.PyJWTError,
@@ -617,7 +716,7 @@ class RelayLogin:
                 IndexError,
                 AttributeError,
             ):
-                reply = WebReply.json(403, {"error": "relay_login_invalid"})
+                reply = _login_error(request, 403, "relay_login_invalid")
             await reply.send(send)
 
         return route

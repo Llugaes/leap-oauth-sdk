@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>$title</title>
+  <style nonce="$nonce">
+    * { box-sizing: border-box }
+    body {
+      margin: 0; padding: 20px 16px; min-height: 100vh; min-height: 100svh; display: flex;
+      background: #f3f6f5; color: #1b302e;
+      font: 14px/1.6 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow-wrap: anywhere;
+    }
+    main {
+      margin: auto; width: 100%; max-width: 414px; min-width: 0; padding: 26px 28px;
+      background: white; border: 1px solid #dae3e0; border-radius: 16px;
+      box-shadow: 0 8px 32px #193d3210, 0 1px 3px #193d3205;
+    }
+    h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 20px; line-height: 1.4; font-weight: 650 }
+    .mark {
+      display: grid; place-items: center; background: #10685c; width: 24px; height: 26px;
+      clip-path: polygon(50% 0, 96% 16%, 92% 61%, 80% 80%, 50% 100%, 20% 80%, 8% 61%, 4% 16%);
+    }
+    .mark::before {
+      content: ""; width: 9px; height: 5px; border: solid white; border-width: 0 0 2px 2px;
+      transform: translateY(-2px) rotate(-45deg);
+    }
+    p { margin: 0; font-size: 13px; color: #506561 }
+    .address { margin: 12px 0 16px; color: #344e49; user-select: all }
+    a { color: #0d655a; font-weight: 600 }
+    button {
+      display: flex; justify-content: center; align-items: center; gap: 9px;
+      width: 100%; min-height: 42px; padding: 10px 14px; border: 0; border-radius: 8px;
+      font: 600 14px/1.5 system-ui, sans-serif; color: white; background: #0d655a; cursor: pointer;
+    }
+    button:hover { background: #07554c }
+    button:active { background: #07473f }
+    button:focus-visible { outline: 3px solid #80b9ac; outline-offset: 2px }
+    button:disabled { cursor: wait; color: #14584f; background: #e3f1ed }
+    button[aria-busy="true"]::before {
+      content: ""; width: 12px; height: 12px; border: 2px solid #a2c9bf;
+      border-top-color: #14584f; border-radius: 50%;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      button[aria-busy="true"]::before { animation: spin .85s linear infinite }
+      @keyframes spin { to { transform: rotate(360deg) } }
+    }
+    [role="status"] { margin-top: 10px }
+    [role="status"][data-error] { color: #a23924 }
+    .notice { border-top: 1px solid #e5ebe9; margin-top: 16px; padding-top: 14px }
+    @media (max-width: 460px), (max-height: 340px) {
+      body { background: white; padding: 0 }
+      main { border: 0; padding: 20px; box-shadow: none }
+    }
+    @media (max-height: 280px) {
+      main { padding: 12px 18px }
+      .address { margin: 6px 0 10px }
+      .notice { margin-top: 10px; padding-top: 8px }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1><span class="mark" aria-hidden="true"></span>$title</h1>
+    $content
+  </main>
+  $scripts
+</body>
+</html>

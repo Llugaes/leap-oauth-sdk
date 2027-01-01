@@ -62,6 +62,22 @@ def site(options):
     )
 
 
+async def test_browser_callback_failure_offers_a_fresh_login_and_preserves_api_errors(settings):
+    async with site(settings[1]) as app:
+        page = await app.get("/login")
+        assert "正在前往公司登录" in page.text
+        assert "document.forms[0].submit()" in page.text
+        assert "使用公司账号登录" not in page.text
+        assert "style-src 'nonce-" in page.headers["content-security-policy"]
+        posted = {"assertion": "sensitive-input"}
+        error = await app.post(CALLBACK, data=posted, headers={"Accept": "text/html"})
+        assert error.status_code == 403 and 'href="/login"' in error.text
+        assert "sensitive-input" not in error.text and "relay_login_invalid" in error.text
+        assert "no-store" in error.headers["cache-control"]
+        api = await app.post(CALLBACK, data=posted)
+        assert api.status_code == 403 and api.json() == {"error": "relay_login_invalid"}
+
+
 async def begin(app):
     page = await app.get("/login")
     assert "no-store" in page.headers["cache-control"]

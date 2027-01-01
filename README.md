@@ -160,11 +160,15 @@ python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
 只有签发端已允许本业务域名，且业务能接受明文站点的会话冒用和内容篡改风险时才启用。办公网页面及其 Cookie、普通请求、业务数据仍可能暴露。员工须在可信 HTTPS 窗口核对地址、开发者、操作人、项目和目标。只在该窗口填入或领取密钥。对普通 HTTP 页面、日志、URL 和返回值里的敏感数据，SDK 无法补救。
 
 1. 安装 `python -m pip install 'leap-oauth-sdk[office-http]==0.7.0'`。沿用中转配置，保持签发端 HTTPS。为此站单独设置 `APP_ORIGIN=http://app.example.com`、`LEAP_WEB_MODE=relay` 和 `LEAP_RELAY_ALLOW_HTTP=1`。使用稳定的专用 `COOKIE_SECRET` 和共享登录存储，避免同一主机承载其他站点。
-2. 在可信部署终端用实际服务环境执行下列命令。首次由指定开发者在签发端 HTTPS 窗口核对站点并填写这个指纹，随后用户从业务 `/login` 进入。浏览器须允许弹窗、Web Crypto 及写入剪贴板。HTTP 会话最长 120 秒，敏感操作超时后重新发起。普通员工无法抢先登记。
+2. 仅首次启用 HTTP 中转时，由 `APP_DEVELOPER` 指定的开发者在签发端 HTTPS 窗口核对站点并填入 16 位部署指纹。同配置升级和扩容沿用原登记。普通员工、直连和 HTTPS 中转免填。浏览器须允许弹窗、Web Crypto 及写入剪贴板。HTTP 会话最长 120 秒，敏感操作超时后重新发起。普通员工无法抢先登记。
+
+在业务容器或受信发布终端执行下列命令。终端须使用该部署的 `AUTH_ISSUER`、`FEISHU_TENANT`、`APP_DEVELOPER`、`COOKIE_SECRET` 和上面的 HTTP 中转配置。命令只在本地计算指纹，无需联网或连接数据库。使用密钥管理注入原密钥，避免将密钥放进命令行。
 
 ~~~bash
-python -c 'import os; from leap_oauth_sdk import AppAccess; print(AppAccess.web("reports", origin=os.environ["APP_ORIGIN"]).actions.activation_code)'
+python -m leap_oauth_sdk.fingerprint
 ~~~
+
+若应用自行提供站点地址且未设置 `APP_ORIGIN`，请加 `--origin http://app.example.com`，使用实际业务地址，省略路径和末尾斜杠。若无法进入容器，可由发布人员在加载相同配置的受控发布步骤运行，仅将结果交给指定开发者。现有 Python 入口 `login.actions.activation_code` 返回相同值。请勿从 HTTP 页面取值或把指纹写入公共日志。
 
 3. 服务接入 `app = AppAccess.web("reports", origin=...)` 并挂载 `app.middleware`。浏览器加载同源 `/auth/relay.js`。业务端核验本地权限，按实际操作生成 `operation`、可读的 `context` 和完整非密输入 `payload`，确认前后传入相同参数。浏览器首次请求不带 `grant`，服务返回 HTTP 428 和 `{"relay": await app.actions.begin_action(request, **params)}`。前端调用 `LeapRelay.run(send)`，其中 `send(grant)` 把相同业务请求和可选的 `grant` 同源 POST 到原地址并返回 Fetch Response。已取得 428 时可以传第二个参数 `initialResponse`。业务端执行 `decision = await app.actions.confirm_action(request, grant=grant, **params)`，核对 `decision.username`、最新角色和目标版本，再写入。SDK 绑定本站会话、操作内容和一次性请求。不要把 `grant` 本身放进 `payload`。
 4. 默认 `mode="confirm"` 只确认操作。写入新凭据时用 `mode="input"` 和 `fields={"api_key":"新 API Key"}`，从 `decision.secrets` 读取，仅允许覆盖。领取新凭据时用 `mode="deliver"`，服务生成随机回执，保存其摘要并将凭据置为待启用，返回 `{"id": key_id, "delivery": decision.deliver_secret(secret, receipt)}`。同一确认窗口最多有 60 秒领取。复制成功后 `send` 收到 `{id, receipt}`，服务须核对员工、权限、项目、凭据、有效期和回执摘要，原子地消费回执并启用。确认、复制或回执失败时保持停用，过期后重新创建。业务端负责这些持久化和授权规则。

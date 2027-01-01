@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import os
 import re
 import secrets
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -40,6 +43,58 @@ def office(monkeypatch, tmp_path):
     return key
 
 
+def fingerprint(*args):
+    return subprocess.run(
+        [sys.executable, "-m", "leap_oauth_sdk.fingerprint", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=12,
+    )
+
+
+def test_release_console_matches_runtime_without_store(office, monkeypatch, tmp_path):
+    monkeypatch.setenv("APP_ORIGIN", SITE)
+    expected = RelayLogin.from_env(origin=SITE).activation_code
+    unused = tmp_path / "must-not-be-created.db"
+    monkeypatch.setenv("LEAP_RELAY_STORE", str(unused))
+    result = fingerprint()
+    assert result.returncode == 0 and result.stderr == ""
+    assert result.stdout == expected + "\n"
+    assert re.fullmatch("[0-9a-f]{16}", expected)
+    assert not unused.exists()
+    monkeypatch.delenv("APP_ORIGIN")
+    monkeypatch.delenv("LEAP_RELAY_STORE")
+    monkeypatch.delenv("LEAP_RELAY_JWKS")
+    assert fingerprint("--origin", SITE).stdout == expected + "\n"
+    assert fingerprint("--origin", "http://other.example.com").stdout != result.stdout
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("APP_ORIGIN", "https://app.example.com"),
+        ("APP_ORIGIN", SITE + "/extra"),
+        ("APP_ORIGIN", ""),
+        ("LEAP_WEB_MODE", "direct"),
+        ("LEAP_RELAY_ALLOW_HTTP", "0"),
+        ("COOKIE_SECRET", "bad-secret"),
+    ],
+)
+def test_fingerprint_requires_exact_office_config(office, monkeypatch, key, value):
+    monkeypatch.setenv("APP_ORIGIN", SITE)
+    monkeypatch.setenv(key, value)
+    result = fingerprint()
+    assert result.returncode == 2 and not result.stdout
+    assert result.stderr and "Traceback" not in result.stderr
+    assert os.environ["COOKIE_SECRET"] not in result.stderr
+
+
+def test_fingerprint_rejects_ambiguous_origin(office, monkeypatch):
+    monkeypatch.setenv("APP_ORIGIN", SITE)
+    assert fingerprint("--origin", SITE + ".other").returncode == 2
+
+
 def test_office_requires_explicit_relay_even_with_allow_flag(office, monkeypatch):
     with pytest.raises(ConfigurationError):
         AppAccess.api("office-api", resource=SITE + "/api")
@@ -71,6 +126,15 @@ async def test_office_login_and_approval_share_the_live_provider(office):
         response = await http.get("/login")
         assert response.status_code == 200
         assert "disabled" in response.text
+        assert "使用公司账号登录" in response.text and "auth.example.com" in response.text
+        nonce = re.search(r'<style nonce="([^"]+)">', response.text)[1]
+        policy = response.headers["content-security-policy"]
+        assert f"style-src 'nonce-{nonce}'" in policy and "unsafe-inline" not in policy
+        assert f"script-src 'self' 'nonce-{nonce}'" in policy
+        assert (
+            "frame-ancestors 'none'" in policy and "no-store" in response.headers["cache-control"]
+        )
+        assert 'role="status"' in response.text and 'lang="zh-CN"' in response.text
         assert app.actions.activation_code not in response.text
         script = await http.get("/auth/relay.js")
         assert script.status_code == 200
