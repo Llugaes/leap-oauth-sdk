@@ -1,0 +1,158 @@
+"""Common web entry and same-request confirmation in the office HTTP mode."""
+
+import asyncio
+import json
+import re
+import secrets
+import time
+from types import SimpleNamespace
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from leap_oauth_sdk import AppAccess, ConfigurationError, Forbidden, RelayLogin
+from leap_oauth_sdk.relay_actions import APPROVAL
+from leap_oauth_sdk.relay_box import digest, seal
+from leap_oauth_sdk.web_http import WebReply
+
+SITE = "http://app.example.com"
+ISSUER = "https://auth.example.com"
+
+
+@pytest.fixture
+def office(monkeypatch, tmp_path):
+    key = Ed25519PrivateKey.generate()
+    public = json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key()))
+    public.update(kid="issuer", alg="EdDSA")
+    for name, value in {
+        "AUTH_ISSUER": ISSUER,
+        "FEISHU_TENANT": "sandbox",
+        "APP_DEVELOPER": "reports.dev",
+        "COOKIE_SECRET": secrets.token_urlsafe(40),
+        "LEAP_RELAY_JWKS": json.dumps({"keys": [public]}),
+        "LEAP_RELAY_STORE": str(tmp_path / "office.db"),
+        "LEAP_WEB_MODE": "relay",
+        "LEAP_RELAY_ALLOW_HTTP": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    return key
+
+
+def test_office_requires_explicit_relay_even_with_allow_flag(office, monkeypatch):
+    with pytest.raises(ConfigurationError):
+        AppAccess.api("office-api", resource=SITE + "/api")
+    with pytest.raises(ConfigurationError):
+        AppAccess.web("office-host", origin=SITE + "/extra")
+    with pytest.raises(ConfigurationError):
+        _ = AppAccess.web("office-https", origin=SITE.replace("http:", "https:")).actions
+    with pytest.raises(ConfigurationError):
+        RelayLogin.from_env(origin=ISSUER.replace("https:", "http:"))
+    monkeypatch.setenv("LEAP_RELAY_ALLOW_HTTP", "0")
+    with pytest.raises(ConfigurationError):
+        AppAccess.web("office-disabled", origin=SITE)
+    monkeypatch.setenv("LEAP_WEB_MODE", "direct")
+    monkeypatch.setenv("LEAP_RELAY_ALLOW_HTTP", "1")
+    with pytest.raises(ConfigurationError):
+        AppAccess.web("office-direct", origin=SITE)
+
+
+async def test_office_login_and_approval_share_the_live_provider(office):
+    async def unused(scope, receive, send):
+        await WebReply(401).send(send)
+
+    app = AppAccess.web("office-check", origin=SITE)
+    other = AppAccess.web("office-replica", origin=SITE)
+    assert app.actions.activation_code == other.actions.activation_code
+    async with httpx.AsyncClient(
+        base_url=SITE, transport=httpx.ASGITransport(app=app.middleware(unused))
+    ) as http:
+        response = await http.get("/login")
+        assert response.status_code == 200
+        assert "disabled" in response.text
+        assert app.actions.activation_code not in response.text
+        script = await http.get("/auth/relay.js")
+        assert script.status_code == 200
+        assert "window.LeapRelay" in script.text
+        route = re.search(r'name="request" value="([^"]+)"', response.text)[1]
+        flow = jwt.decode(route, options={"verify_signature": False})
+        now = int(time.time())
+        claims = {
+            "iss": ISSUER,
+            "aud": flow["iss"],
+            "iat": now,
+            "exp": now + 30,
+            "session_exp": now + 120,
+            "tenant": "sandbox",
+            "sub": "feishu:user_id:u1",
+            "nonce": flow["nonce"],
+            "jti": "one",
+            "username": "alice",
+            "central_owner": True,
+            "redirect_uri": SITE + "/auth/callback",
+        }
+        signed = jwt.encode(
+            claims,
+            office,
+            algorithm="EdDSA",
+            headers={"kid": "issuer", "typ": "leap-office-login+jwt"},
+        )
+        for corrupt in (signed, "AA"):
+            assert (
+                await http.post(
+                    "/auth/callback", data={"assertion": corrupt}, headers={"Origin": SITE}
+                )
+            ).status_code == 403
+        result = await http.post(
+            "/auth/callback",
+            data={"assertion": seal(signed, flow["box"], SITE)},
+            headers={"Origin": SITE},
+        )
+        assert result.status_code == 303
+        headers = http.build_request("POST", "/").headers
+        assert "leap-office-" in headers["cookie"]
+        req = SimpleNamespace(
+            scope={"headers": [(b"origin", SITE.encode()), (b"cookie", headers["cookie"].encode())]}
+        )
+        args = dict(operation="更新配置", context={"项目": "预算"}, payload={"review": True})
+        action = await app.actions.begin_action(req, **args)
+        fields = jwt.decode(action["intent"], options={"verify_signature": False})
+        tx = fields.pop("tx")
+        for name in ("iat", "exp", "aud", "iss"):
+            fields.pop(name)
+
+        def approve(**update):
+            data = dict(
+                iss=ISSUER,
+                aud=flow["iss"],
+                iat=now,
+                exp=now + 60,
+                tx=tx,
+                username="alice",
+                central_owner=True,
+                mode="confirm",
+                digest=digest(fields),
+            )
+            token = jwt.encode(
+                {**data, **update},
+                office,
+                algorithm="EdDSA",
+                headers={"kid": "issuer", "typ": APPROVAL},
+            )
+            return seal(token, flow["box"], SITE)
+
+        for grant in (approve(exp=now), approve(aud="wrong"), approve(mode="deliver"), "AA"):
+            with pytest.raises(Forbidden):
+                await other.actions.confirm_action(req, grant=grant, **args)
+        with pytest.raises(Forbidden):
+            await other.actions.confirm_action(req, grant=approve(), **{**args, "payload": {}})
+        results = await asyncio.gather(
+            *(entry.actions.confirm_action(req, grant=approve(), **args) for entry in (app, other)),
+            return_exceptions=True,
+        )
+        assert sum(isinstance(x, Forbidden) for x in results) == 1
+        (decision,) = (x for x in results if not isinstance(x, BaseException))
+        assert decision.username == "alice" and decision.central_owner
+        with pytest.raises(ValueError):
+            decision.deliver_secret("unexpected")

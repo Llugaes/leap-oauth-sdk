@@ -10,28 +10,30 @@ import os
 import re
 import secrets
 import time
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 import jwt
+from cryptography.exceptions import InvalidTag, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from jwt.utils import base64url_encode
 
+from . import relay_actions
 from .cookie_session import MAX_COOKIE_VALUE_BYTES, CookieCipher
 from .employee import Request, User, VerifiedEmployee, validate_key, validate_setting
-from .errors import ConfigurationError, ReauthRequired, Retryable
+from .errors import ConfigurationError, Forbidden, ReauthRequired, Retryable
 from .keystone.middleware import ASGIApp
 from .native import parse_person_key
+from .relay_box import ConfirmedAction, RelayBox, digest
 from .relay_store import RelayStore
 from .resource_declaration import https_url
 from .web_http import Receive, Send, WebReply, WebRequest, web_cookie
 
 _FLOW = "__Host-leap-relay-flow"
-_SESSION = "__Host-leap-relay-session"
-_RESUME = "__Host-leap-relay-resume"
 _NAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 _FLOW_TTL = 300
 _SESSION_TTL = 300
@@ -77,7 +79,7 @@ async def _read_assertion(receive: Receive) -> str:
 
 
 class RelayLogin:
-    """A single HTTPS application. Ordinary OAuth tokens are never accepted here."""
+    """One deployment. HTTP requires explicit activation and an HTTPS issuer."""
 
     def __init__(
         self,
@@ -90,8 +92,11 @@ class RelayLogin:
         jwks: str,
         store: str,
         success_path: str = "/me",
+        allow_http: bool = False,
     ) -> None:
-        if https_url(origin)[1] or https_url(issuer)[1] or origin == issuer:
+        self.http = origin.startswith("http://") and allow_http is True
+        canonical = "https://" + origin[7:] if self.http else origin
+        if https_url(canonical)[1] or https_url(issuer)[1] or canonical == issuer:
             raise ConfigurationError("Expected distinct HTTPS origins")
         if (
             not re.fullmatch(r"/(?!/)[a-zA-Z0-9_./~-]*", success_path)
@@ -120,7 +125,183 @@ class RelayLogin:
         )
         public = self._key.public_key().public_bytes_raw()
         self.client_id = "leap-web:" + base64url_encode(public).decode("ascii")
+        self._box = RelayBox(secret, context) if self.http else None
         self._store = RelayStore(store)
+        prefix = "leap-office-" + digest(origin)[:12] + "-" if self.http else "__Host-leap-relay-"
+        self._flow, self._resume, self._sid = (
+            prefix + part for part in ("flow", "resume", "session")
+        )
+
+    @property
+    def action_box(self) -> RelayBox:
+        if self._box is None:
+            raise ConfigurationError("Enable an office HTTP deployment to use its secure window")
+        return self._box
+
+    @property
+    def activation_code(self) -> str:
+        """Verify the first deployment from its trusted console, never from its HTTP page."""
+        return digest([self.client_id, self.origin, self.action_box.public])[:16]
+
+    def _cookie(self, name: str, value: str, seconds: int) -> bytes:
+        if self.http:
+            return web_cookie(name, value, seconds).replace(b"; Secure;", b";")
+        if name == self._flow:
+            return _flow_cookie(value, seconds)
+        return web_cookie(name, value, seconds)
+
+    async def _action(
+        self,
+        request: Request,
+        *,
+        operation: str,
+        context: Mapping[str, str],
+        payload: object,
+        mode: str,
+        fields: Mapping[str, str] | None,
+        require_session: bool,
+    ) -> dict[str, Any]:
+        if WebRequest(request.scope).header(b"origin") != self.origin.encode():
+            raise Forbidden("invalid_origin", "Expected same-origin approval")
+        labels = dict(fields or {})
+        relay_actions.check_labels(operation, context, labels, mode)
+        session = await self._session(request) if require_session else None
+        if require_session and not session:
+            raise ReauthRequired("login_required", "Please sign in with your employee account")
+        if not require_session and mode != "input":
+            raise ValueError("Only credential entry permits a fresh sign-in")
+        return {
+            "origin": self.origin,
+            "tenant": self.tenant,
+            "mode": mode,
+            "operation": operation,
+            "context": dict(context),
+            "fields": labels,
+            "recipient_hash": digest([session["sub"], session["username"], session.get("binding")])
+            if session
+            else "",
+            "payload_hash": digest([session["session"] if session else None, payload]),
+            "box": self.action_box.public,
+        }
+
+    async def begin_action(
+        self,
+        request: Request,
+        *,
+        operation: str,
+        context: Mapping[str, str],
+        payload: object,
+        mode: str = "confirm",
+        fields: Mapping[str, str] | None = None,
+        require_session: bool = True,
+    ) -> dict[str, str]:
+        """Sign the display values and bind the exact business inputs."""
+        body = await self._action(
+            request,
+            operation=operation,
+            context=context,
+            payload=payload,
+            mode=mode,
+            fields=fields,
+            require_session=require_session,
+        )
+        now = int(time.time())
+        intent = jwt.encode(
+            {
+                **body,
+                "iss": self.client_id,
+                "aud": self.issuer,
+                "iat": now,
+                "exp": now + 120,
+                "tx": secrets.token_urlsafe(32),
+            },
+            self._key,
+            algorithm="EdDSA",
+            headers={"typ": relay_actions.ACTION_REQUEST},
+        )
+        if len(intent) > 12000:
+            raise ValueError("Confirmation details too long")
+        return {"issuer": self.issuer, "intent": intent}
+
+    async def confirm_action(
+        self,
+        request: Request,
+        *,
+        grant: object,
+        operation: str,
+        context: Mapping[str, str],
+        payload: object,
+        mode: str = "confirm",
+        fields: Mapping[str, str] | None = None,
+        require_session: bool = True,
+    ) -> ConfirmedAction:
+        """Consume once across replicas. Recheck permissions at mutation."""
+        body = await self._action(
+            request,
+            operation=operation,
+            context=context,
+            payload=payload,
+            mode=mode,
+            fields=fields,
+            require_session=require_session,
+        )
+        try:
+            if not isinstance(grant, str) or len(grant) > 64000:
+                raise ValueError
+            token = self.action_box.open(grant, self.origin)
+            header = jwt.get_unverified_header(token)
+            if header.get("typ") != relay_actions.APPROVAL or header.get("crit"):
+                raise ValueError
+            key = self._keys[header["kid"]]
+            claims = jwt.decode(
+                token,
+                key.key,
+                algorithms=[key.algorithm_name],
+                issuer=self.issuer,
+                audience=self.client_id,
+                leeway=5,
+                options={
+                    "strict_aud": True,
+                    "require": ["iat", "exp", "tx", "username", "digest", "mode"],
+                },
+            )
+            now = int(time.time())
+            if (
+                not claims.get("nbf", 0) <= now < claims["exp"]
+                or type(claims["iat"]) is not int
+                or type(claims["exp"]) is not int
+                or not claims["iat"] < claims["exp"] <= claims["iat"] + 90
+                or not re.fullmatch(r"[\w-]{43}", claims["tx"], re.ASCII)
+                or claims["mode"] != mode
+                or type(claims["central_owner"]) is not bool
+                or not _NAME.fullmatch(claims["username"])
+                or len(claims["username"]) > 64
+                or digest(body) != claims["digest"]
+            ):
+                raise ValueError
+            values = (
+                self.action_box.inputs(claims["inputs"], claims["tx"]) if mode == "input" else {}
+            )
+            if values.keys() != body["fields"].keys():
+                raise ValueError
+            decision = ConfirmedAction(claims, values, self._key)
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            InvalidTag,
+            UnsupportedAlgorithm,
+            jwt.PyJWTError,
+        ):
+            raise Forbidden(
+                "approval_invalid", "The confirmation does not match this request"
+            ) from None
+        # An intent can produce more than one approval. Consume the original transaction
+        # until the last possible approval is unusable, also after browser retries.
+        if not await asyncio.to_thread(self._store.consume, "confirm:" + claims["tx"], now + 180):
+            raise Forbidden("approval_used", "This confirmation has already been used")
+        return decision
 
     @classmethod
     def from_env(
@@ -135,6 +316,7 @@ class RelayLogin:
 
         return cls(
             origin=origin,
+            allow_http=os.environ.get("LEAP_RELAY_ALLOW_HTTP") == "1",
             success_path=success_path,
             issuer=setting("AUTH_ISSUER").rstrip("/"),
             tenant=setting("FEISHU_TENANT"),
@@ -150,6 +332,7 @@ class RelayLogin:
         nonce = hashlib.sha256(binding.encode()).hexdigest()
         signed = jwt.encode(
             {
+                **({"box": self.action_box.public} if self.http else {}),
                 "iss": self.client_id,
                 "aud": self.issuer,
                 "iat": now,
@@ -175,6 +358,23 @@ class RelayLogin:
             f"default-src 'none'; form-action {self.issuer}; script-src 'nonce-{script}'; "
             "base-uri 'none'; frame-ancestors 'none'"
         )
+        if self.http:
+            page = (
+                '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                "<title>员工登录</title><main><h1>登录内网站点</h1>"
+                "<p>本站使用 HTTP。请只在公司 HTTPS 窗口中输入凭据或领取密钥。</p>"
+                f'<form method="post" action="{self.issuer}/api/identity/relay/start">'
+                f'<input type="hidden" name="request" value="{signed}">'
+                '<button type="submit" disabled>使用公司账号登录</button></form>'
+                '<p role="status"></p></main>'
+                '<script src="/auth/relay.js"></script>'
+                f'<script nonce="{script}">LeapRelay.login(document.forms[0])</script></html>'
+            )
+            policy = (
+                f"default-src 'none'; form-action {self.issuer} 'self'; "
+                f"script-src 'self' 'nonce-{script}'; base-uri 'none'; frame-ancestors 'none'"
+            )
         flow = self._flow_cipher.encrypt({"binding": binding, "exp": now + _FLOW_TTL})
         return WebReply(
             200,
@@ -183,14 +383,17 @@ class RelayLogin:
                 (b"content-type", b"text/html; charset=utf-8"),
                 (b"content-security-policy", policy.encode()),
                 (b"referrer-policy", b"origin"),
-                (b"set-cookie", _flow_cookie(flow, _FLOW_TTL)),
+                (b"set-cookie", self._cookie(self._flow, flow, _FLOW_TTL)),
             ),
         )
 
     def _verify(self, assertion: str, binding: str) -> dict[str, Any]:
+        if self.http:
+            assertion = self.action_box.open(assertion, self.origin)
         header = jwt.get_unverified_header(assertion)
         key = self._keys[header["kid"]]
-        if header.get("typ") != "leap-web-login+jwt" or header.get("crit"):
+        expected_type = "leap-office-login+jwt" if self.http else "leap-web-login+jwt"
+        if header.get("typ") != expected_type or header.get("crit"):
             raise ValueError
         claims = jwt.decode(
             assertion,
@@ -233,17 +436,19 @@ class RelayLogin:
         parse_person_key(claims["sub"])
         if claims.get("binding") is not None:
             validate_key(claims["binding"], "binding")
-        claims["session_exp"] = min(claims["session_exp"], now + _SESSION_TTL)
+        claims["session_exp"] = min(
+            claims["session_exp"], now + (120 if self.http else _SESSION_TTL)
+        )
         return claims
 
     async def _callback(self, request: WebRequest, receive: Receive) -> WebReply:
         if (
-            request.header(b"origin") != self.issuer.encode()
+            request.header(b"origin") != (self.origin if self.http else self.issuer).encode()
             or (request.header(b"content-type") or b"").split(b";")[0]
             != b"application/x-www-form-urlencoded"
         ):
             raise ValueError
-        flow = self._flow_cipher.decrypt(request.cookie(_FLOW), max_age_seconds=_FLOW_TTL)
+        flow = self._flow_cipher.decrypt(request.cookie(self._flow), max_age_seconds=_FLOW_TTL)
         if not flow or "binding" not in flow or flow["exp"] <= time.time():
             raise ValueError
         claims = self._verify(await _read_assertion(receive), flow["binding"])
@@ -271,19 +476,19 @@ class RelayLogin:
             303,
             headers=(
                 (b"location", self.success_path.encode()),
-                (b"set-cookie", _flow_cookie("", 0)),
+                (b"set-cookie", self._cookie(self._flow, "", 0)),
                 # A navigation hint only. No identity or grant can be read from it.
-                (b"set-cookie", web_cookie(_RESUME, "1", 8 * 3600)),
+                (b"set-cookie", self._cookie(self._resume, "1", 8 * 3600)),
                 (
                     b"set-cookie",
-                    web_cookie(_SESSION, cookie, claims["session_exp"] - int(time.time())),
+                    self._cookie(self._sid, cookie, claims["session_exp"] - int(time.time())),
                 ),
             ),
         )
 
     async def _session(self, request: Request) -> dict[str, Any] | None:
         data = self._cipher.decrypt(
-            WebRequest(request.scope).cookie(_SESSION), max_age_seconds=_SESSION_TTL
+            WebRequest(request.scope).cookie(self._sid), max_age_seconds=_SESSION_TTL
         )
         if not data or "session" not in data or data["session_exp"] <= time.time():
             return None
@@ -331,22 +536,39 @@ class RelayLogin:
             return self._start()
         if request.scope["path"] == "/auth/callback":
             return await self._callback(request, receive)
+        if request.scope["path"] == "/auth/relay.js":
+            return WebReply(
+                200,
+                Path(__file__).with_name("relay.js").read_bytes(),
+                (
+                    (b"content-type", b"text/javascript; charset=utf-8"),
+                    (b"x-content-type-options", b"nosniff"),
+                ),
+            )
         if request.header(b"origin") != self.origin.encode():
             raise ValueError
+        return await self.logout(request)
+
+    async def logout(self, request: Request) -> WebReply:
+        if WebRequest(request.scope).header(b"origin") != self.origin.encode():
+            return WebReply.json(403, {"error": "invalid_origin"})
         data = await self._session(request)
         if data:
             await asyncio.to_thread(self._store.revoke, data["session"])
         return WebReply(
             204,
             headers=(
-                (b"set-cookie", web_cookie(_SESSION, "", 0)),
-                (b"set-cookie", web_cookie(_RESUME, "", 0)),
-                (b"set-cookie", _flow_cookie("", 0)),
+                (b"set-cookie", self._cookie(self._sid, "", 0)),
+                (b"set-cookie", self._cookie(self._resume, "", 0)),
+                (b"set-cookie", self._cookie(self._flow, "", 0)),
             ),
         )
 
     def middleware(self, app: ASGIApp) -> ASGIApp:
         methods = {"/login": "GET", "/auth/callback": "POST", "/logout": "POST"}
+
+        if self.http:
+            methods["/auth/relay.js"] = "GET"
 
         async def route(scope: MutableMapping[str, Any], receive: Receive, send: Send) -> None:
             method = methods.get(scope.get("path", ""))
@@ -362,14 +584,14 @@ class RelayLogin:
                     and scope["path"] == self.success_path
                     and request.header(b"sec-fetch-mode") == b"navigate"
                     and request.header(b"sec-fetch-dest") == b"document"
-                    and request.cookie(_RESUME) == "1"
-                    and not request.cookie(_SESSION)
+                    and request.cookie(self._resume) == "1"
+                    and not request.cookie(self._sid)
                 ):
                     await WebReply(
                         303,
                         headers=(
                             (b"location", b"/login"),
-                            (b"set-cookie", web_cookie(_RESUME, "", 0)),
+                            (b"set-cookie", self._cookie(self._resume, "", 0)),
                         ),
                     ).send(send)
                     return
@@ -379,10 +601,22 @@ class RelayLogin:
                 await WebReply(405, headers=((b"allow", method.encode()),)).send(send)
                 return
             try:
+                if self.http and (
+                    request.header(b"host") != self.origin[7:].encode() or scope["scheme"] != "http"
+                ):
+                    raise ValueError
                 reply = await self._reply(request, receive)
             except Retryable:
                 reply = WebReply.json(503, {"error": "relay_store_unavailable"})
-            except (jwt.PyJWTError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            except (
+                InvalidTag,
+                jwt.PyJWTError,
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                AttributeError,
+            ):
                 reply = WebReply.json(403, {"error": "relay_login_invalid"})
             await reply.send(send)
 

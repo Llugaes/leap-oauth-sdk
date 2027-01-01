@@ -353,9 +353,13 @@ dev = [
     { name = "respx" },
     { name = "ruff" },
 ]
+office-http = [
+    { name = "cryptography" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", marker = "extra == 'office-http'", specifier = ">=49" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
     { name = "pyright", marker = "extra == 'dev'" },
@@ -365,7 +369,7 @@ requires-dist = [
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.21" },
     { name = "ruff", marker = "extra == 'dev'" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["office-http", "dev"]
 
 [[package]]
 name = "nodeenv"

@@ -32,6 +32,7 @@ Repository = "https://github.com/Llugaes/leap-oauth-sdk"
 Issues = "https://github.com/Llugaes/leap-oauth-sdk/issues"
 
 [project.optional-dependencies]
+office-http = ["cryptography>=49"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Awaitable, Callable, Collection, MutableMapping
+import os
+from collections.abc import Awaitable, Callable, Collection, Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from .facade import Auth, EmployeeActor
 from .keystone.middleware import ASGIApp
 from .mcp import MCPBinding
 from .profiles import user_profile
+from .relay_box import ConfirmedAction
 from .resource import DelegatedActor, Resource
 from .resource_declaration import https_url, metadata_path, serve_documents
 from .runtime import AppRuntime, Binding, Dispatch, for_app
@@ -37,6 +39,39 @@ class _ProfileEntry(Protocol):
 @runtime_checkable
 class _OwnerEntry(Protocol):
     async def is_owner(self, request: Request) -> bool: ...
+
+
+@runtime_checkable
+class WebActions(Protocol):
+    """Trusted-window operations exposed by a capable web provider."""
+
+    @property
+    def activation_code(self) -> str: ...
+
+    async def begin_action(
+        self,
+        request: Request,
+        *,
+        operation: str,
+        context: Mapping[str, str],
+        payload: object,
+        mode: str = "confirm",
+        fields: Mapping[str, str] | None = None,
+        require_session: bool = True,
+    ) -> dict[str, str]: ...
+
+    async def confirm_action(
+        self,
+        request: Request,
+        *,
+        grant: object,
+        operation: str,
+        context: Mapping[str, str],
+        payload: object,
+        mode: str = "confirm",
+        fields: Mapping[str, str] | None = None,
+        require_session: bool = True,
+    ) -> ConfirmedAction: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -120,21 +155,35 @@ class AppAccess:
 
     @classmethod
     def web(cls, app_id: str, *, origin: str) -> AppAccess:
-        """Login, callback, logout and current employee at the configured HTTPS origin."""
+        """Login, callback, logout and current employee at a fixed web origin."""
         from .web_login import sakamoto_web
 
-        if https_url(origin)[1]:
+        office = (
+            os.environ.get("LEAP_WEB_MODE") == "relay"
+            and os.environ.get("LEAP_RELAY_ALLOW_HTTP") == "1"
+            and origin.startswith("http://")
+        )
+        if https_url("https://" + origin[7:] if office else origin)[1]:
             raise ConfigurationError("Expected an origin without a path")
         runtime = for_app(app_id)
         bound = runtime.bind("app.web", sakamoto_web, origin=origin)
 
         def selected() -> _Entry:
             entry = cast(object, bound.current())
-            if not isinstance(entry, _Entry):
+            if not isinstance(entry, _Entry) or (office and not isinstance(entry, WebActions)):
                 raise ConfigurationError("Expected a web login provider")
             return entry
 
         return cls(runtime, selected, kind="web", target=origin)
+
+    @property
+    def actions(self) -> WebActions:
+        """Use the same provider selection as the current web request."""
+        if self._kind == "web" and self._target.startswith("http://"):
+            entry = self._select()
+            if isinstance(entry, WebActions):
+                return entry
+        raise ConfigurationError("The selected web provider has no office approval window")
 
     @classmethod
     def api(cls, app_id: str, *, resource: str) -> AppAccess:
