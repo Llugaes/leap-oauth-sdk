@@ -1,6 +1,6 @@
 # Java 后端参考接入 Sakamoto v2
 
-本文说明跨语言实现边界，不包含已交付的 Java SDK。Python `leap-oauth-sdk 0.7.2.dev1` 的 `AppAccess` 和 Provider 演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
+本文说明跨语言实现边界，不包含已交付的 Java SDK。Python `leap-oauth-sdk 0.7.2` 的 `AppAccess` 和 Provider 演示了如何隔离协议细节。Java 可在自己的适配层处理发现、登录、验票和换票，业务只依赖已验证身份、调用类型和本地授权。
 
 ## 只接网页登录
 
