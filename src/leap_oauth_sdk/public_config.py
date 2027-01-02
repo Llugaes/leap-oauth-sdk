@@ -57,6 +57,7 @@ class SignedFeed[T: _Document]:
     """Transport and high-water storage shared by expiring and durable feeds."""
 
     _prefix = b""
+    _limit = _LIMIT
     _slot = 1
     location: str
     public_key: bytes
@@ -81,7 +82,7 @@ class SignedFeed[T: _Document]:
     def _fetch(self) -> bytes:
         if Path(self.location).is_absolute():
             with Path(self.location).open("rb") as stream:
-                return stream.read(_LIMIT + 1)
+                return stream.read(self._limit + 1)
         with httpx.stream(
             "GET",
             self.location,
@@ -94,12 +95,15 @@ class SignedFeed[T: _Document]:
             raw = bytearray()
             for chunk in response.iter_raw(chunk_size=8192):
                 raw.extend(chunk)
-                if len(raw) > _LIMIT:
+                if len(raw) > self._limit:
                     raise ConfigurationError("Provider configuration too large")
             return bytes(raw)
 
     def _verify(self, data: bytes, app: str, now: int) -> T:
         raise NotImplementedError
+
+    def _validate_update(self, old: T, new: T) -> None:
+        """Durable feeds can additionally enforce continuity across revisions."""
 
     def _load(
         self, app: str, check: Callable[[str], None], *, force: bool, cache_only: bool
@@ -139,6 +143,9 @@ class SignedFeed[T: _Document]:
         if row is not None and isinstance(row[2], int) and 0 <= now - row[2] < self.poll_seconds:
             expiry = verify(row[1], 0).expires_at
             fresh = expiry is None or now < expiry
+        if fresh and not force and row is not None and isinstance(row[2], int):
+            # One atomic read already contains the complete signed state.
+            return (verify(row[0], 0) if row[0] else None, verify(row[1], 0), int(row[2]), False)
         if not cache_only and (force or not fresh):
             try:
                 data = self._fetch()
@@ -156,6 +163,8 @@ class SignedFeed[T: _Document]:
             try:
                 incoming = verify(data, now)
                 check(incoming.provider)
+                if head and incoming.revision > head.revision:
+                    self._validate_update(head, incoming)
                 if head and incoming.revision <= head.revision and data != latest:
                     raise ConfigurationError("Stale or conflicting provider revision")
             except ConfigurationError:

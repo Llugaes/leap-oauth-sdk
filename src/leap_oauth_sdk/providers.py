@@ -1,5 +1,6 @@
 """Employee authentication adapters. Select exactly one source at application startup."""
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -53,7 +54,7 @@ class KeystoneProvider:
             )
         except ValueError as exc:
             raise InvalidResponse("keystone_account_invalid", "Invalid gateway account") from exc
-        return VerifiedEmployee(user)
+        return VerifiedEmployee(user, issued_at=int(time.time()))
 
 
 def bearer_token(request: Request) -> str:
@@ -241,6 +242,7 @@ class SakamotoProvider:
         return VerifiedEmployee(
             user,
             expires_at=expires_at,
+            issued_at=identity.issued_at,
             binding=identity.union_id,
             owner_check=lambda: self._verifier.is_platform_owner(identity),
             set_cookie=cookie,

@@ -35,6 +35,7 @@ class BrowserCredentials:
     binding: str | None = field(default=None, repr=False)
     owner_check: Callable[[], bool] | None = field(default=None, repr=False)
     audience: str = ""
+    issued_at: int | None = field(default=None, kw_only=True)
 
     def require_live(self) -> None:
         try:
@@ -54,6 +55,10 @@ class BrowserCredentials:
             raise InvalidResponse("browser_expiry_invalid", "Invalid browser expiry")
         if min(self.expires_at, self.auth_expires_at) <= time():
             raise ReauthRequired("browser_session_expired", "Browser session expired")
+
+        from .employment import resolve_employee
+
+        resolve_employee(self.user, issued_at=self.issued_at, check_time=True)
 
     def to_browser_payload(self) -> dict[str, Any]:
         return {
@@ -78,6 +83,7 @@ class BrowserCredentials:
             session.identity.union_id,
             owner_check,
             session.identity.audience,
+            issued_at=session.identity.issued_at,
         )
 
 
@@ -223,6 +229,7 @@ class BrowserCookieProvider:
             credentials.user,
             expires_at=min(after.expires_at, after.auth_expires_at or 0),
             binding=credentials.binding,
+            issued_at=credentials.issued_at,
             owner_check=credentials.owner_check,
             set_cookie=access.save(after, credentials.user) if after != before else None,
             cookie_session=after,

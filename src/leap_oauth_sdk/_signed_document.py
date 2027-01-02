@@ -22,10 +22,12 @@ _B64URL_SEGMENT_RE = re.compile(rb"[A-Za-z0-9_-]+")
 _JWS = jwt.PyJWS(algorithms=[_ALGORITHM])
 
 
-def decode_document(data: bytes, public_key: bytes, *, typ: str) -> dict[str, object]:
+def decode_document(
+    data: bytes, public_key: bytes, *, typ: str, max_bytes: int = _MAX_MANIFEST_BYTES
+) -> dict[str, object]:
     """Verify a bounded, canonical JWS in one specific signing domain."""
     raw_data = _require_bytes(data, "Signed manifest data must be bytes")
-    if not raw_data or len(raw_data) > _MAX_MANIFEST_BYTES:
+    if not raw_data or len(raw_data) > max_bytes:
         raise ConfigurationError("Signed manifest size is invalid")
     verifying_key = _load_public_key(public_key)
 

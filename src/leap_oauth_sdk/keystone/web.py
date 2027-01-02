@@ -16,7 +16,7 @@ from ..employee import Request, User, VerifiedEmployee, validate_setting
 from ..errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
 from .identity import parse_profile
 
-SessionReader = Callable[[Request], Awaitable[tuple[User, int] | None]]
+SessionReader = Callable[[Request], Awaitable[tuple[User, int] | tuple[User, int, int] | None]]
 
 
 def _https(url: str, *, callback: bool = False) -> str:
@@ -54,7 +54,8 @@ class KeystoneWeb:
 
     Save the authorization request in the initiating browser's server-side session.
     The callback consumes that exact pending request atomically before any exchange.
-    Store only the returned User and a local expiry. Login conveys no Owner grant.
+    Store the returned User and a local expiry. For employment continuity
+    also persist the verified sign-in time as the third item. Login conveys no Owner grant.
     """
 
     def __init__(
@@ -166,10 +167,16 @@ class KeystoneWeb:
         session = await self._load_session(request)
         if session is None:
             raise ReauthRequired("keystone_login_required", "Local sign-in required")
-        user, expires_at = session
-        if user.authority != self.authority or type(expires_at) is not int:
+        user, expires_at = session[:2]
+        issued_at = session[2] if len(session) == 3 else None
+        if (
+            user.authority != self.authority
+            or type(expires_at) is not int
+            or issued_at is not None
+            and (type(issued_at) is not int or not 0 < issued_at < expires_at)
+        ):
             raise ReauthRequired("keystone_session_invalid", "Invalid local session")
-        return VerifiedEmployee(user, expires_at=expires_at)
+        return VerifiedEmployee(user, expires_at=expires_at, issued_at=issued_at)
 
 
 def _access_token(response: httpx.Response) -> str:

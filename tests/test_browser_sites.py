@@ -6,7 +6,7 @@ import respx
 
 from leap_oauth_sdk import ConfigurationError, CookieCipher, ReauthRequired
 from leap_oauth_sdk.sites import BearerSite, BrowserSettings, StoredSite, validate_browser_owner
-from leap_oauth_sdk.testing import MemorySessionStore
+from leap_oauth_sdk.testing import MemorySessionStore, employee_trust
 
 from .conftest import JWKS_URL, LOGOUT_URL, SESSION_URL, TOKEN_URL
 from .test_cookie_session import ACTIVE, SECRET
@@ -52,6 +52,14 @@ async def test_stored_site_and_existing_bearer(config, browser_client, browser_k
         recovered = await create().resolve("key")
         assert recovered.user == signed_in.user
         assert recovered.session_id == "bsid-1"
+        with employee_trust("spec", (site.authority,)):
+            employee_site = create()
+            assert employee_site.authority == employee_site.directory_authority == site.authority
+            # Resolve the original persisted session, including its old subject.
+            again = await employee_site.resolve("key")
+            assert again.user.account == recovered.user.account
+            assert again.session_id == recovered.session_id
+            assert token.call_count == 3
         online.respond(401)
         with pytest.raises(ReauthRequired):
             await create().resolve("key")

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
+import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 from .accounts import employee_aliases
-from .employee import Request, User, check_permission
+from .employee import Request, User, VerifiedEmployee, check_permission
+from .employment import company_account, company_role_key, resolve_employee
 from .errors import ConfigurationError, Forbidden, OAuthSDKError, ReauthRequired
 from .existing import ExistingAccess
 from .facade import Auth, EmployeeActor
@@ -34,6 +37,11 @@ class _Entry(Protocol):
 @runtime_checkable
 class _ProfileEntry(Protocol):
     async def current_user(self, request: Request) -> User | None: ...
+
+
+@runtime_checkable
+class _ProofEntry(Protocol):
+    async def verified_employee(self, request: Request) -> VerifiedEmployee | None: ...
 
 
 @runtime_checkable
@@ -263,7 +271,29 @@ class AppAccess:
     async def require_user(self, request: Request) -> User:
         if self._kind == "obo":
             raise Forbidden("delegated_required", "Expected a delegated request")
-        return await self._select().require_user(request)
+        entry = self._select()
+        if self._custom_employees():
+            return await self._custom_employee(entry, request)
+        return await entry.require_user(request)
+
+    def _custom_employees(self) -> bool:
+        return (
+            self._kind == "web"
+            and "LEAP_EMPLOYEE_TRUST" in os.environ
+            and self._runtime.snapshot().provider is not None
+        )
+
+    async def _custom_employee(self, entry: _Entry, request: Request) -> User:
+        issued_at = None
+        if isinstance(entry, _ProofEntry):
+            proof = await entry.verified_employee(request)
+            if proof is None or proof.expires_at is not None and proof.expires_at <= time.time():
+                raise ReauthRequired("login_required", "Expected a current sign-in")
+            user, issued_at = proof.user, proof.issued_at
+        else:
+            user = await entry.require_user(request)
+        await asyncio.to_thread(resolve_employee, user, issued_at=issued_at, check_time=True)
+        return user
 
     async def current_user(self, request: Request) -> User:
         """Display the current employee with optional directory enrichment."""
@@ -272,6 +302,8 @@ class AppAccess:
         entry = self._select()
         if isinstance(entry, ResourceEndpoint):
             return await entry.auth.current_user(request)
+        if self._custom_employees():
+            return user_profile(await self._custom_employee(entry, request))
         if isinstance(entry, _ProfileEntry):
             user = await entry.current_user(request)
             if user is None:
@@ -284,6 +316,9 @@ class AppAccess:
         if self._kind != "web":
             raise ConfigurationError("Expected a web login entry")
         entry = self._select()
+        if self._custom_employees():
+            employee = await self._custom_employee(entry, request)
+            return await asyncio.to_thread(self._runtime.is_central_owner, employee)
         user = await entry.require_user(request)
         if isinstance(entry, _OwnerEntry):
             return await entry.is_owner(request)
@@ -294,6 +329,12 @@ class AppAccess:
         if isinstance(accounts, str):
             raise ConfigurationError("Expected a collection of exact account keys")
         selection = self._runtime.snapshot()
+        company = company_account(user)
+        if company is not None:
+            if company_role_key(company) in accounts:
+                return True
+            if company.generation:
+                return False
         return any(key in accounts for key in role_keys(user)) or (
             selection.provider is None and any(key in accounts for key in employee_aliases(user))
         )

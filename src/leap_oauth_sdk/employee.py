@@ -66,6 +66,7 @@ class VerifiedEmployee:
     """Only a trusted provider may supply evidence to the current request."""
 
     user: User
+    issued_at: int | None = field(default=None, kw_only=True)
     expires_at: int | None = None
     binding: str | None = field(default=None, repr=False)
     owner_check: Callable[[], bool] | None = field(default=None, repr=False)

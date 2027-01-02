@@ -12,6 +12,7 @@ from .browser import BrowserSSO, LogoutScope
 from .config import BrowserClientConfig, LeapAuthConfig
 from .cookie_session import CookieCipher, CookieSession, CookieSessionManager, SessionStore
 from .employee import Request, User
+from .employment import company_scope
 from .errors import ConfigurationError, Forbidden, OAuthSDKError
 from .native import DirectoryClient, NativeAccessTokenVerifier, NativeIdentity, parse_person_key
 from .providers import StoredBrowser, native_user
@@ -112,7 +113,6 @@ class StoredSite:
         self.store = store
         self.sso = settings.browser()
         self.cookies = CookieSessionManager(self.sso, cipher)
-        self.authority = settings.auth.issuer
         self.directory_client = DirectoryClient(
             settings.auth,
             lookup_token=directory_token() if callable(directory_token) else directory_token,
@@ -120,6 +120,11 @@ class StoredSite:
             async_http_client=settings.transport,
         )
         self.directory_authority = f"{settings.auth.issuer.rstrip('/')}/feishu/{settings.tenant}"
+        self.authority = (
+            self.directory_authority
+            if company_scope(self.directory_authority)
+            else settings.auth.issuer
+        )
         self.web = WebAuth(
             StoredBrowser(self.cookies, store, read_key),
             authority=self.authority,

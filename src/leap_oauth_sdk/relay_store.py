@@ -18,7 +18,7 @@ def _digest(value: str) -> str:
 
 
 class RelayStore:
-    """Persist only digests and expiry. No assertions, tokens or profiles."""
+    """Keep nonce digests, expiry and the highest signed employment decision."""
 
     def __init__(self, location: str) -> None:
         self.location = location
@@ -39,6 +39,11 @@ class RelayStore:
                 " nonce TEXT PRIMARY KEY, session_hash TEXT UNIQUE, expires BIGINT NOT NULL)"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS leap_web_expiry ON leap_web_relay(expires)")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS leap_relay_employee ("
+                " digest TEXT PRIMARY KEY, revision BIGINT NOT NULL,"
+                " generation BIGINT NOT NULL, owner INTEGER NOT NULL, changed BIGINT NOT NULL)"
+            )
 
     @contextmanager
     def _open(self) -> Generator[Any]:
@@ -72,6 +77,38 @@ class RelayStore:
                 (_digest(nonce), _digest(session), expires),
             )
             return session if row.rowcount == 1 else None
+
+    def observe_employee(self, key: str, revision: int, generation: int, *, owner: bool) -> bool:
+        """Fence older signed sessions after any worker has seen a newer decision."""
+        with self._open() as conn:
+            row = conn.execute(
+                self._sql(
+                    "SELECT revision,generation,owner,changed FROM leap_relay_employee"
+                    " WHERE digest=?"
+                ),
+                (key,),
+            ).fetchone()
+            if row is not None and row[0] >= revision:
+                # A newer global revision may only concern other employees.
+                return revision >= row[3] and tuple(row[1:3]) == (generation, int(owner))
+            row = conn.execute(
+                self._sql(
+                    "INSERT INTO leap_relay_employee(digest,revision,generation,owner,changed)"
+                    " VALUES (?,?,?,?,0) ON CONFLICT(digest) DO UPDATE"
+                    " SET changed=CASE WHEN excluded.owner!=leap_relay_employee.owner"
+                    " OR excluded.generation!=leap_relay_employee.generation"
+                    " THEN excluded.revision ELSE leap_relay_employee.changed END,"
+                    " revision=excluded.revision,generation=excluded.generation,"
+                    " owner=excluded.owner"
+                    " WHERE (excluded.revision>leap_relay_employee.revision"
+                    " AND excluded.generation>=leap_relay_employee.generation)"
+                    " OR (excluded.revision=leap_relay_employee.revision"
+                    " AND excluded.generation=leap_relay_employee.generation"
+                    " AND excluded.owner=leap_relay_employee.owner)"
+                ),
+                (key, revision, generation, int(owner)),
+            )
+            return row.rowcount == 1
 
     def active(self, session: str) -> bool:
         with self._open() as conn:

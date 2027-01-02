@@ -328,3 +328,122 @@ def test_mcp_requires_verified_client_and_completed_local_guard(selection):
         assert client.post("/mcp", headers=headers).status_code == 403
         assert checked == ["Employee"]
         assert client.post("/different", headers=headers).status_code == 404
+
+
+async def test_signed_round_trip_with_a_single_grant_and_history(
+    selection, tmp_path, monkeypatch, respx_mock, browser_key, browser_claims
+):
+    """Keep the application and SQLite file live while changing only the signed selection."""
+    import sqlite3
+    from contextlib import closing
+
+    from leap_oauth_sdk import company_account, company_role_key
+    from leap_oauth_sdk.testing import employee_trust
+
+    runtime, public, select = selection
+    for name, value in {
+        "AUTH_ISSUER": ISSUER,
+        "FEISHU_TENANT": "tenant-test",
+        "APP_CONTACT": "admin@example.com",
+        "APP_NAME": "Reports",
+    }.items():
+        monkeypatch.setenv(name, value)
+    employee = "same.name"
+    path = tmp_path / "business.sqlite"
+    native_authority = ISSUER + "/feishu/tenant-test"
+    audience = ORIGIN + "/api"
+    respx_mock.get(JWKS_URL).respond(json={"keys": [browser_key.jwk]})
+    original = browser_key.sign(browser_claims(aud=audience, username=employee))
+    opaque = User(OTHER, employee, username=employee)
+
+    class DirectoryOnly(Opaque):
+        def verify(self, token, *, allow_probe=False):
+            if token != "username-only":
+                raise ReauthRequired("invalid_token", "Unknown credential")
+            return VerifiedResource(
+                VerifiedEmployee(opaque, issued_at=int(time.time())), client_id="reader"
+            )
+
+    def build(*, resource):
+        return ResourceEndpoint(
+            resource=resource, issuer=OTHER, auth=Resource(DirectoryOnly(resource))
+        )
+
+    runtime.configure(public, providers=(Provider("other", {"app.api": build}),))
+    entry = AppAccess.api(runtime.app, resource=audience)
+    select(1, "sakamoto")
+    with employee_trust("unit.example", (native_authority, OTHER)):
+        source = User(native_authority, "feishu:user_id:UserOne", username=employee)
+        index = company_role_key(company_account(source))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT UNIQUE, grant_key TEXT);
+                CREATE TABLE tasks(id INTEGER PRIMARY KEY, owner INTEGER, result TEXT);
+                INSERT INTO tasks VALUES(1,17,'historic result');
+            """)
+            db.execute("INSERT INTO members VALUES(17,?,?)", (employee, index))
+
+        async def business(scope, receive, send):
+            try:
+                user = await entry.require_user(SimpleNamespace(scope=scope))
+                account = company_account(user)
+                with closing(sqlite3.connect(path)) as db:
+                    rows = db.execute(
+                        "SELECT m.grant_key,t.result FROM members m "
+                        "JOIN tasks t ON t.owner=m.id WHERE m.name=?",
+                        (account.username,),
+                    ).fetchall()
+                if not rows or not entry.account_in(user, [rows[0][0]]):
+                    raise Forbidden("access_required", "Grant required")
+                await respond(send, 200, rows[0][1])
+            except OAuthSDKError as exc:
+                await respond(send, exc.status)
+
+        transport = httpx.ASGITransport(app=entry.middleware(business))
+        async with httpx.AsyncClient(base_url=ORIGIN, transport=transport) as client:
+
+            async def read(token):
+                return await client.get("/api", headers={"authorization": "Bearer " + token})
+
+            assert (await read(original)).text == "historic result"
+            select(2, "other")
+            assert (await read("username-only")).text == "historic result"
+            assert (await read(original)).status_code == 401
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE members SET grant_key=NULL WHERE id=17")
+            assert (await read("username-only")).status_code == 403
+            select(3, "sakamoto")
+            assert (await read(original)).status_code == 403
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE members SET grant_key=? WHERE id=17", (index,))
+            assert (await read(original)).text == "historic result"
+            assert (await read("username-only")).status_code == 401
+
+
+async def test_custom_web_authenticates_before_profile_or_owner(selection):
+    from leap_oauth_sdk.testing import employee_trust
+
+    runtime, source, select = selection
+
+    class Browser:
+        def middleware(self, app):
+            return app
+
+        async def require_user(self, request):
+            return User(OTHER, "employee", username="employee")
+
+        async def is_owner(self, request):
+            return True
+
+    runtime.configure(
+        source, providers=(Provider("other", {"app.web": lambda *, origin: Browser()}),)
+    )
+    entry = AppAccess.web(runtime.app, origin=ORIGIN)
+    select(1, "other")
+    with employee_trust("unit", [OTHER]):
+        assert (await entry.current_user(None)).account == "employee"
+        assert not await entry.is_central_owner(None)
+    with employee_trust("unit", [OTHER], blocked=["employee"]):
+        for operation in (entry.current_user, entry.require_user, entry.is_central_owner):
+            with pytest.raises(Forbidden):
+                await operation(None)

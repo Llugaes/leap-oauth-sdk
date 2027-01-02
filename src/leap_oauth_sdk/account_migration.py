@@ -7,6 +7,8 @@ from typing import Literal
 
 from .directory import Candidate
 from .employee import User, validate_key
+from .employment import company_account, company_role_key, company_scope
+from .errors import Forbidden
 from .shared import role_key
 
 
@@ -77,6 +79,61 @@ def plan_employee_migration(
         return EmployeeMigration(key, digest, target, role_key(User(authority, target)), "matched")
 
     return tuple(match(key) for key in keys)
+
+
+def plan_company_migration(
+    accounts: Iterable[str],
+    *,
+    before: Iterable[Candidate],
+    after: Iterable[Candidate],
+    old_authority: str,
+    new_authority: str,
+) -> tuple[EmployeeMigration, ...]:
+    """Read-only review. No email matching, implicit merges or grants after a departure."""
+    scope = company_scope(old_authority)
+    if old_authority == new_authority or not scope or company_scope(new_authority) != scope:
+        raise ValueError("Expected distinct trusted sources in the same company")
+    sources = tuple(before)
+    previous = plan_employee_migration(accounts, authority=old_authority, directory=sources)
+    original = {row.user.username: row.user for row in sources if row.user.username}
+    rows = tuple(after)
+    if any(row.user.authority != new_authority for row in rows):
+        raise ValueError("Unexpected target authority")
+    by_name = {row.user.username: row for row in rows}
+    names = Counter(row.user.username.casefold() for row in rows if row.user.username)
+    accounts_in_use = Counter(row.user.account.casefold() for row in rows)
+
+    def match(row: EmployeeMigration) -> EmployeeMigration:
+        if row.status != "matched" or row.replacement is None:
+            return row
+        name = row.replacement
+        target = by_name.get(name)
+
+        def unresolved(status: Literal["inactive", "ambiguous", "missing"]) -> EmployeeMigration:
+            return EmployeeMigration(row.previous, row.previous_role_key, None, None, status)
+
+        if names[name.casefold()] > 1:
+            return unresolved("ambiguous")
+        if not target:
+            return unresolved("missing")
+        if target.status != "active":
+            return unresolved("inactive")
+        if accounts_in_use[target.user.account.casefold()] != 1:
+            return unresolved("ambiguous")
+        try:
+            old = company_account(original[name])
+            new = company_account(target.user)
+        except Forbidden:
+            return unresolved("ambiguous")
+        if old is None or old != new:
+            return unresolved("ambiguous")
+        if old.generation:
+            return unresolved("inactive")
+        return EmployeeMigration(
+            row.previous, row.previous_role_key, old.username, company_role_key(old), "matched"
+        )
+
+    return tuple(match(row) for row in previous)
 
 
 def _mailbox(row: Candidate) -> str | None:

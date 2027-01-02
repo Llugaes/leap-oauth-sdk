@@ -13,7 +13,14 @@ from .browser import BrowserSession, BrowserSSO
 from .config import split_endpoint
 from .directory import Candidate, LookupResult, SearchPage
 from .employee import User, validate_key
-from .errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 from .runtime import for_app
 from .web_entry import BrowserCredentials, DirectoryCandidate, sakamoto_refresh_credential
 
@@ -48,6 +55,7 @@ class ResourceCredential:
     binding: str | None = field(default=None, repr=False)
     owner_check: Callable[[], bool] | None = field(default=None, repr=False)
     owner_probe_check: Callable[[], bool] | None = field(default=None, repr=False)
+    issued_at: int | None = field(default=None, kw_only=True)
 
     def require_current(self, *, audience: str, allow_probe: bool) -> None:
         if self.audience != audience:
@@ -91,6 +99,10 @@ class ResourceCredential:
             raise InvalidResponse(
                 "resource_proof_invalid", "Invalid resource verification"
             ) from exc
+        if self.kind in ("employee", "delegated", "probe"):
+            from .employment import resolve_employee
+
+            resolve_employee(self.user, issued_at=self.issued_at, check_time=True)
         if self.kind == "probe" and not allow_probe:
             raise Forbidden("access_required", "An installation probe cannot authorize access")
 
@@ -102,17 +114,28 @@ class ResourceCredential:
     def principal_type(self) -> str:
         return self.kind if self.kind in ("service", "bot") else "human"
 
+    def _owner_current(self) -> bool:
+        from .employment import platform_owner_current
+
+        try:
+            self.require_current(audience=self.audience, allow_probe=True)
+            return platform_owner_current(self.user, True)
+        except (ConfigurationError, OAuthSDKError):
+            return False
+
     def has_owner(self) -> bool:
         return (
-            time.time() < self.expires_at
+            self.kind == "employee"
             and self.owner_check is not None
+            and self._owner_current()
             and self.owner_check() is True
         )
 
     def has_owner_probe(self) -> bool:
         return (
-            time.time() < self.expires_at
+            self.kind == "probe"
             and self.owner_probe_check is not None
+            and self._owner_current()
             and self.owner_probe_check() is True
         )
 

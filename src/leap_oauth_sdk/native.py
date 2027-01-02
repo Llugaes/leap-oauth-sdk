@@ -17,7 +17,14 @@ import httpx
 import jwt
 
 from .config import STRICT_ACCESS_TOKEN_MAX_BYTES, LeapAuthConfig, split_endpoint
-from .errors import ConfigurationError, Forbidden, InvalidResponse, ReauthRequired, Retryable
+from .errors import (
+    ConfigurationError,
+    Forbidden,
+    InvalidResponse,
+    OAuthSDKError,
+    ReauthRequired,
+    Retryable,
+)
 from .tokens import AccessTokenVerifier, RegisteredClaimsPolicy
 
 NATIVE_TOKEN_VERSION = "sakamoto_feishu_access_token.v2"
@@ -204,6 +211,7 @@ class NativeAccessTokenVerifier:
             and identity.raw_claims.get("sakamoto_platform_owner") is True
             and identity.status != "inactive"
             and identity.expires_at + self._config.leeway_seconds > time.time()
+            and native_owner_current(identity)
         )
 
     def is_platform_owner_probe(self, identity: object) -> bool:
@@ -229,6 +237,7 @@ class NativeAccessTokenVerifier:
             and identity.raw_claims.get("sakamoto_platform_owner_probe") is True
             and identity.status != "inactive"
             and identity.expires_at + self._config.leeway_seconds > time.time()
+            and native_owner_current(identity)
         )
 
     def verify(self, token: str) -> NativeIdentity:
@@ -321,6 +330,16 @@ class NativeAccessTokenVerifier:
         # Only the verified v2 issuer may supply this binding. Display fields and
         # nested actor claims are never account sources.
         username = _username(claims["username"]) if "username" in claims else None
+        check = claims.get("username_check", "verified" if username else "unavailable")
+        if check in ("conflict", "disabled"):
+            raise Forbidden(f"employee_{check}", "Employee account is not eligible")
+        if check != ("verified" if username else "unavailable"):
+            raise _invalid("username_check")
+        from .employment import check_native_employment
+
+        check_native_employment(
+            self.config.issuer, self._tenant, sub, username, issued_at, claims.get("employment")
+        )
         return NativeIdentity(
             person_key=sub,
             username=username,
@@ -378,15 +397,50 @@ def _username(value: object) -> str:
     return value
 
 
+def _recheck(identity: NativeIdentity):
+    from .employment import check_native_employment
+
+    return check_native_employment(
+        identity.issuer,
+        identity.feishu_tenant,
+        identity.person_key,
+        identity.username,
+        identity.issued_at,
+        identity.raw_claims.get("employment"),
+    )
+
+
+def native_owner_current(identity: NativeIdentity, *, check_roster: bool = True) -> bool:
+    """Recheck the employee and any signed company binding at point of use."""
+    from .employee import User
+    from .employment import platform_owner_current
+
+    try:
+        if _recheck(identity) is None or not check_roster:
+            return True
+        user = User(
+            f"{identity.issuer.rstrip('/')}/feishu/{identity.feishu_tenant}",
+            identity.person_key,
+            username=identity.username,
+        )
+        return platform_owner_current(user, True)
+    except (ConfigurationError, OAuthSDKError):
+        return False
+
+
 def grant_matches(subject_ref: str, bound_union_id: str | None, identity: NativeIdentity) -> bool:
     """Match inside the verifier's configured issuer namespace, never by actor or display."""
     try:
         parse_person_key(identity.person_key)
-    except ValueError:
+        account = _recheck(identity)
+    except (ValueError, OAuthSDKError):
         return False
-    matches = subject_ref == identity.person_key or (
-        identity.username is not None and subject_ref == identity.username
-    )
+    if account and account.generation:
+        matches = subject_ref == account.access_key
+    else:
+        matches = subject_ref == identity.person_key or (
+            identity.username is not None and subject_ref == identity.username
+        )
     return matches and (
         bound_union_id is None or bool(bound_union_id) and bound_union_id == identity.union_id
     )

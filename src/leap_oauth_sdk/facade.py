@@ -52,8 +52,16 @@ class EmployeeActor:
     binding: str | None = field(repr=False)
     _expires_at: int | None = field(repr=False)
     _owner_check: Callable[[], bool] | None = field(repr=False)
+    _issued_at: int | None = field(default=None, repr=False, kw_only=True)
 
     def is_current(self) -> bool:
+        try:
+            self.require_current()
+        except (ConfigurationError, OAuthSDKError):
+            return False
+        return True
+
+    def _request_active(self) -> bool:
         state = _current.get()
         expiry = self._expires_at
         return (
@@ -69,8 +77,11 @@ class EmployeeActor:
         return self.is_current() and check is not None and check() is True
 
     def require_current(self) -> None:
-        if not self.is_current():
+        if not self._request_active():
             raise ReauthRequired("employee_not_current", "Employee proof missing or expired")
+        from .employment import resolve_employee
+
+        resolve_employee(self.user, issued_at=self._issued_at, check_time=True)
 
 
 class ResourceActor:
@@ -371,7 +382,13 @@ class Auth:
             raise ReauthRequired("employee_request_mismatch", "Request credential changed")
         if proof.user.authority != self._authority:
             raise InvalidResponse("employee_authority_mismatch", "Unexpected authority")
-        state.actor = EmployeeActor(proof.user, proof.binding, proof.expires_at, proof.owner_check)
+        state.actor = EmployeeActor(
+            proof.user,
+            proof.binding,
+            proof.expires_at,
+            proof.owner_check,
+            _issued_at=proof.issued_at,
+        )
         state.set_cookie = proof.set_cookie
         state.cookie_session = proof.cookie_session
         state.recovery_cookie = proof.clear_recovery

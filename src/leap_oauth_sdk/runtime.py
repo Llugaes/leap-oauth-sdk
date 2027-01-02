@@ -18,6 +18,12 @@ from typing import Any, cast
 from weakref import WeakKeyDictionary
 
 from .employee import User, validate_key
+from .employment import (
+    company_account,
+    company_role_key,
+    company_scope,
+    employment_policy,
+)
 from .errors import ConfigurationError, Forbidden, InvalidResponse, Retryable
 from .keystone.middleware import ASGIApp
 from .native import (
@@ -25,6 +31,7 @@ from .native import (
     PERSON_KEY_PREFIX,
     DirectoryClient,
     NativeIdentity,
+    native_owner_current,
     parse_person_key,
     valid_user_id,
 )
@@ -36,7 +43,6 @@ from .shared import (
     SharedTrust,
     resolve_roles,
     role_key,
-    role_keys,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -282,10 +288,7 @@ class AppRuntime:
 
     def is_central_owner(self, user: User, *, platform_owner: bool = False) -> bool:
         """Check central Owner membership for an already authenticated employee."""
-        listed = any(self.is_central_owner_key(key) for key in role_keys(user))
-        if self._shared and self._shared.trust.central_owners:
-            return listed
-        return listed or platform_owner is True
+        return self.roles(user, platform_owner=platform_owner).central_owner
 
     def is_central_developer(self, user: User) -> bool:
         """Compatibility for older callers. Developer access is now business-local."""
@@ -297,6 +300,11 @@ class AppRuntime:
         if shared is None or not shared.trust.central_owners:
             return
         shared.refresh_roles_for_write()
+        employment = employment_policy(force=True)
+        if employment is not None:
+            policy = shared.policy()
+            if policy is None or policy.revision != employment.roles_revision:
+                raise Retryable("owner_accounts_mismatch", "Employment and owner revisions differ")
         if self._shared is not shared:
             raise Retryable("auth_roles_unavailable", "Central owner roster is unavailable")
 
@@ -372,6 +380,28 @@ class AppRuntime:
             ) from exc
         if len(unique) != len(persons):
             raise InvalidResponse("owner_accounts_invalid", "Invalid owner directory response")
+        if not native and company_scope(authority):
+            company = employment_policy()
+            assert company is not None
+            keys: set[str] = set()
+            for name in unique:
+                verified = company_account(User(authority, name, username=name))
+                if verified is None:
+                    raise Retryable("owner_accounts_mismatch", "Owner account is unverified")
+                keys.add(company_role_key(verified))
+            if (
+                revision != policy.revision
+                or revision != company.roles_revision
+                or keys != set(company.owners)
+                or not policy.owners.issuperset(company.owners.values())
+                or len(company.owners) * 2 != len(policy.owners)
+                or self._shared is not shared
+                or shared.policy() != policy
+            ):
+                raise Retryable(
+                    "owner_accounts_mismatch", "Owner directory and signed roster differ"
+                )
+            return unique
         required = frozenset(role_key(User(authority, account)) for account in unique)
         aliases = (
             frozenset(role_key(User(reader.config.issuer, account)) for account in unique)
@@ -436,6 +466,7 @@ class AppRuntime:
         trust = self._shared.trust if self._shared else None
         return bool(
             trust
+            and not company_scope(authority)
             and trust.single_tenant_authority == authority
             and self.is_central_owner(
                 User(identity.issuer, identity.person_key, username=identity.username)
@@ -495,8 +526,10 @@ class AppRuntime:
         ):
             return False
         if self._shared and self._shared.trust.central_owners:
-            return self._native_roster_owner(identity)
-        return platform_owner is True
+            return native_owner_current(identity, check_roster=False) and self._native_roster_owner(
+                identity
+            )
+        return platform_owner is True and native_owner_current(identity)
 
     def is_native_owner_probe(
         self, identity: NativeIdentity, *, platform_owner: bool = False
@@ -519,8 +552,10 @@ class AppRuntime:
         ):
             return False
         if self._shared and self._shared.trust.central_owners:
-            return self._native_roster_owner(identity)
-        return platform_owner is True
+            return native_owner_current(identity, check_roster=False) and self._native_roster_owner(
+                identity
+            )
+        return platform_owner is True and native_owner_current(identity)
 
     def is_central_owner_key(self, digest: str) -> bool:
         """Protect a managed roster entry. This check cannot authenticate an actor."""

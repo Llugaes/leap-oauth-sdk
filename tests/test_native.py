@@ -149,3 +149,39 @@ def test_rsa_key_can_be_enabled_explicitly_and_other_algorithms_remain_rejected(
     )
     with pytest.raises(OAuthSDKError):
         verify_native_access_token(token, **kwargs, allowed_algorithms=("EdDSA",))
+
+
+@pytest.mark.parametrize(
+    "check,username,accepted",
+    [
+        ("verified", "alice", True),
+        ("unavailable", None, True),
+        ("verified", None, False),
+        ("unavailable", "alice", False),
+        ("disabled", None, False),
+        ("conflict", None, False),
+        ("conflict", "alice", False),
+        ("unknown", None, False),
+    ],
+)
+def test_signed_username_check_cannot_hide_a_conflict(vector_clock, check, username, accepted):
+    vector = copy.deepcopy(next(value for value in VECTORS["token_vectors"] if value["accept"]))
+    claims = vector["claims"]
+    claims["username_check"] = check
+    claims.pop("username", None)
+    if username:
+        claims["username"] = username
+    if accepted:
+        assert verify_vector(vector).username == username
+    else:
+        with pytest.raises(OAuthSDKError):
+            verify_vector(vector)
+
+
+def test_rehire_never_falls_back_to_original_grant(vector_clock):
+    vector = copy.deepcopy(next(value for value in VECTORS["token_vectors"] if value["accept"]))
+    vector["claims"].update(
+        username="alice", employment={"scope": "group", "revision": 5, "generation": 1}
+    )
+    with pytest.raises(OAuthSDKError, match="employee trust"):
+        verify_vector(vector)

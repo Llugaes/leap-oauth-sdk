@@ -27,6 +27,7 @@ from .device import DeviceClient, DeviceStart
 from .directory import Candidate, DirectoryDepartment, GrantTarget, LookupResult, SearchPage
 from .eligibility import EligibilityClient, EligibilityResult, EntitlementProbeDescriptor
 from .employee import EmployeeProvider, User, VerifiedEmployee
+from .employment import CompanyAccount, company_account, company_role_key, company_scope
 from .errors import (
     ConfigurationError,
     Forbidden,
@@ -84,7 +85,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.7.1"
+__version__ = "0.7.2.dev1"
 
 
 def static_dir() -> Path:
@@ -107,6 +108,7 @@ __all__ = [
     "BrowserSSO",
     "BrowserSession",
     "Candidate",
+    "CompanyAccount",
     "ConfigurationError",
     "CookieCipher",
     "CookieCodec",
@@ -181,6 +183,9 @@ __all__ = [
     "complete_profile",
     "complete_profiles",
     "delegated_token",
+    "company_account",
+    "company_role_key",
+    "company_scope",
     "employee_account",
     "employee_aliases",
     "employee_subject",

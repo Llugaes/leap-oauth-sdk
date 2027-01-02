@@ -155,6 +155,13 @@ class DelegatedActor(ResourceActor):
     audience: str
     expires_at: int
     delegation: Mapping[str, Any] = field(repr=False)
+    issued_at: int | None = field(default=None, kw_only=True)
+
+    def require_current(self) -> None:
+        from .employment import resolve_employee
+
+        ResourceActor.require_current(self)
+        resolve_employee(self.user, issued_at=self.issued_at, check_time=True)
 
 
 # The existing live actors are the proof. A profile or an installation probe is not.
@@ -315,6 +322,7 @@ class SakamotoResourceProvider:
                     identity.audience,
                     expires_at,
                     identity.actor,
+                    issued_at=identity.issued_at,
                 ),
                 identity,
             )
@@ -324,6 +332,7 @@ class SakamotoResourceProvider:
                 user,
                 expires_at=expires_at,
                 binding=identity.union_id,
+                issued_at=identity.issued_at,
                 owner_check=lambda: access.is_platform_owner(identity),
             ),
             identity,
@@ -461,6 +470,10 @@ class Resource(Auth):
     @staticmethod
     def _check_expiry(proof: VerifiedResource) -> None:
         expiry = proof.actor.expires_at
+        if isinstance(proof.actor, VerifiedEmployee | DelegatedActor):
+            from .employment import resolve_employee
+
+            resolve_employee(proof.actor.user, issued_at=proof.actor.issued_at, check_time=True)
         if expiry is not None and time.time() >= expiry:
             raise ReauthRequired("resource_expired", "Resource proof expired")
 

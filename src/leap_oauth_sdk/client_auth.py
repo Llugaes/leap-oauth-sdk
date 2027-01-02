@@ -19,7 +19,6 @@ from .employee import User
 from .errors import Forbidden, InvalidResponse, OAuthSDKError, ReauthRequired, Retryable
 from .native import NativeIdentity
 from .runtime import AppRuntime
-from .shared import role_keys
 from .web_entry import BrowserCredentials
 
 SAKAMOTO_CONTRACTS = frozenset({"principal_v1", "feishu_native_v2"})
@@ -300,7 +299,7 @@ def client_owner_check(
     if selection.provider is None:
         return None
     try:
-        digests = role_keys(User(authority, identity.subject_id, username=identity.username))
+        employee = User(authority, identity.subject_id, username=identity.username)
     except ValueError:
         return None
 
@@ -312,7 +311,13 @@ def client_owner_check(
                 identity.require(audience=audience, browser=False, default_selected=False)
             except OAuthSDKError:
                 return False
-            return any(runtime.is_central_owner_key(key) for key in digests)
+            from .employment import resolve_employee
+
+            try:
+                resolve_employee(employee, issued_at=identity.issued_at, check_time=True)
+                return runtime.is_central_owner(employee)
+            except OAuthSDKError:
+                return False
 
     return check
 

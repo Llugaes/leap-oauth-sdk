@@ -212,3 +212,58 @@ def test_issuer_trust_and_storage_are_explicit(settings):
     ]:
         with pytest.raises(ConfigurationError):
             RelayLogin(**{**options, **override})
+
+
+async def test_relay_receives_one_employee_proof_without_backchannel(settings, monkeypatch):
+    from leap_oauth_sdk import CompanyAccount, Forbidden, company_account
+
+    key, options = settings
+    monkeypatch.setenv(
+        "LEAP_EMPLOYEE_TRUST",
+        json.dumps(
+            {
+                "scope": "example",
+                "authorities": [ISSUER + "/feishu/company"],
+                "location": "relay",
+            }
+        ),
+    )
+    old = {"scope": "example", "revision": 5, "generation": 0}
+    new = {"scope": "example", "revision": 7, "generation": 1}
+    async with site(options) as a, site(options) as b:
+        first = await begin(a)
+        assert (await submit(a, key, first)).status_code == 403
+        assert (await submit(a, key, dict(first, employment=old))).status_code == 303
+        assert (await a.get("/me")).json()["owner"]
+        second = await begin(b)
+        assert (
+            await submit(b, key, dict(second, employment=new, central_owner=False))
+        ).status_code == 303
+        assert not (await b.get("/me")).json()["owner"]
+        with pytest.raises(Forbidden, match="newer"):
+            await a.get("/me")
+        login = RelayLogin(**options)
+        raw = b.build_request("GET", "/me").headers["cookie"]
+        request = SimpleNamespace(scope={"headers": [(b"cookie", raw.encode())]})
+        proof = await login.verified_employee(request)
+        assert company_account(proof.user) == CompanyAccount("example", "alice.dev", 1)
+        assert (await a.post("/logout", headers={"Origin": ORIGIN})).status_code == 204
+        replay = await begin(a)
+        assert (await submit(a, key, dict(replay, employment=old))).status_code == 403
+        assert not (await b.get("/me")).json()["owner"]
+
+
+async def test_rehired_relay_requires_employment_proof_even_with_a_fresh_login(settings):
+    from leap_oauth_sdk.testing import employee_trust
+
+    key, options = settings
+    with employee_trust("group", [ISSUER + "/feishu/company"], generations={"alice.dev": 1}):
+        async with site(options) as client:
+            claims = await begin(client)
+            assert (await submit(client, key, claims)).status_code == 403
+            assert (await client.get("/me")).status_code == 401
+            employment = {"scope": "group", "generation": 1, "revision": 1}
+            assert (
+                await submit(client, key, dict(claims, employment=employment))
+            ).status_code == 303
+            assert (await client.get("/me")).json()["owner"] is False

@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from ._signed_document import decode_document
 from .accounts import employee_aliases
 from .employee import User
+from .employment import company_owner, platform_owner_current
 from .errors import ConfigurationError, Retryable
 from .public_config import PublicConfig, Schedule, SignedFeed
 from .signed_config import Manifest
@@ -254,9 +255,14 @@ def resolve_roles(
     local_developer: bool,
     exclude_developer: bool,
 ) -> Roles:
-    central_owner = platform_owner is True or (
-        policy is not None and any(key in policy.owners for key in role_keys(user))
+    central_owner = (
+        platform_owner_current(user, platform_owner is True) if policy is None else False
     )
+    if policy is not None:
+        match = company_owner(user, revision=policy.revision, owners=policy.owners)
+        if match is None:
+            match = platform_owner is True or any(key in policy.owners for key in role_keys(user))
+        central_owner = central_owner or match
     # Old documents still require strict validation. Neither their Dev entries nor
     # the legacy exclude_developer argument can change a local developer grant.
     owner = central_owner or local_owner is True

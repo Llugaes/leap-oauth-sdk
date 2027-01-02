@@ -40,6 +40,26 @@ def test_old_and_signed_native_accounts_keep_their_protocol_keys(key):
         employee_aliases(SimpleNamespace(username="untrusted", account="old"))
 
 
+def test_verified_original_grant_cannot_survive_a_rehire(key):
+    from leap_oauth_sdk.testing import employee_trust
+
+    verifier, old = native(key, username="employee.one")
+    authority = f"{old.issuer}/feishu/{old.feishu_tenant}"
+    with employee_trust("spec", (authority,), generations={"employee.one": 1}):
+        assert not verifier.is_platform_owner(old)
+        assert not grant_matches(old.person_key, None, old)
+        assert not grant_matches("employee.one", None, old)
+        assert not grant_matches("employment:1:employee.one", None, old)
+        _, current = native(
+            key,
+            username="employee.one",
+            employment={"scope": "spec", "generation": 1, "revision": 1},
+        )
+        assert grant_matches("employment:1:employee.one", None, current)
+        assert not grant_matches(old.person_key, None, current)
+        assert not grant_matches("employee.one", None, current)
+
+
 def test_employee_subject_survives_renewal_without_username(key):
     _, named = native(key, username="employee.one")
     _, original = native(key)

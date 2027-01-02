@@ -37,6 +37,7 @@ def _proof(credential: ResourceCredential) -> VerifiedResource:
             user,
             expires_at=credential.expires_at,
             binding=credential.binding,
+            issued_at=credential.issued_at,
             owner_check=credential.has_owner,
         )
     elif credential.kind == "delegated":
@@ -47,6 +48,7 @@ def _proof(credential: ResourceCredential) -> VerifiedResource:
             credential.audience,
             credential.expires_at,
             {"sub": credential.delegated_by},
+            issued_at=credential.issued_at,
         )
     elif credential.kind == "probe":
         actor = EntitlementProbe(

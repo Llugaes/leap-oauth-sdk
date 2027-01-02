@@ -113,7 +113,22 @@ def test_office_requires_explicit_relay_even_with_allow_flag(office, monkeypatch
         AppAccess.web("office-direct", origin=SITE)
 
 
-async def test_office_login_and_approval_share_the_live_provider(office):
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_office_login_and_approval_share_the_live_provider(office, monkeypatch, scoped):
+    evidence = {}
+    if scoped:
+        monkeypatch.setenv(
+            "LEAP_EMPLOYEE_TRUST",
+            json.dumps(
+                {
+                    "scope": "example",
+                    "authorities": [ISSUER + "/feishu/sandbox"],
+                    "location": "relay",
+                }
+            ),
+        )
+        evidence = {"employment": {"scope": "example", "generation": 0, "revision": 2}}
+
     async def unused(scope, receive, send):
         await WebReply(401).send(send)
 
@@ -150,6 +165,7 @@ async def test_office_login_and_approval_share_the_live_provider(office):
             "session_exp": now + 120,
             "tenant": "sandbox",
             "sub": "feishu:user_id:u1",
+            **evidence,
             "nonce": flow["nonce"],
             "jti": "one",
             "username": "alice",
@@ -197,6 +213,7 @@ async def test_office_login_and_approval_share_the_live_provider(office):
                 central_owner=True,
                 mode="confirm",
                 digest=digest(fields),
+                **evidence,
             )
             token = jwt.encode(
                 {**data, **update},
@@ -218,5 +235,17 @@ async def test_office_login_and_approval_share_the_live_provider(office):
         assert sum(isinstance(x, Forbidden) for x in results) == 1
         (decision,) = (x for x in results if not isinstance(x, BaseException))
         assert decision.username == "alice" and decision.central_owner
+        if scoped:
+            # Updates for unrelated employees must not sign the user out.
+            newer = {"scope": "example", "generation": 0, "revision": 3}
+            with pytest.raises(Forbidden):
+                await other.actions.confirm_action(req, grant=approve(employment=newer), **args)
+            assert (await app.require_user(req)).username == "alice"
+            with pytest.raises(Forbidden):
+                await other.actions.confirm_action(
+                    req, grant=approve(employment={**newer, "generation": 1, "revision": 4}), **args
+                )
+            with pytest.raises(Forbidden):
+                await app.require_user(req)
         with pytest.raises(ValueError):
             decision.deliver_secret("unexpected")
