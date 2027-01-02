@@ -2,7 +2,7 @@
 
 业务服务接入 Sakamoto 和 Keystone 的 Python SDK。Sakamoto 入口通过 **Feishu native v2** 验证员工 access token。Keystone 支持受信网关身份或独立网页登录。业务根据身份判断本地角色、数据范围和操作权限。
 
-**`leap-oauth-sdk 0.7.0`** 需要 Python 3.12+。新业务可用 [AppAccess](#按应用选择鉴权来源)，已接入的服务可用 [AppAccess.existing](#存量业务接入) 继续使用原有会话和授权。
+**`leap-oauth-sdk 0.7.1`** 需要 Python 3.12+。新业务可用 [AppAccess](#按应用选择鉴权来源)，已接入的服务可用 [AppAccess.existing](#存量业务接入) 继续使用原有会话和授权。
 
 ## 先选要接入的功能
 
@@ -27,15 +27,15 @@
 <a id="install"></a>
 ## 安装
 
-候选验收使用同批构建的 wheel 与源码包。将两个文件放在空目录中，运行 `python -m pip install ./leap_oauth_sdk-0.7.0-py3-none-any.whl fastapi uvicorn`，再用 `python -m tarfile -e leap_oauth_sdk-0.7.0.tar.gz .` 解压进入 `leap_oauth_sdk-0.7.0/examples/`。正式发布后可从 PyPI 安装指定版本。
+候选验收使用同批构建的 wheel 与源码包。将两个文件放在空目录中，运行 `python -m pip install ./leap_oauth_sdk-0.7.1-py3-none-any.whl fastapi uvicorn`，再用 `python -m tarfile -e leap_oauth_sdk-0.7.1.tar.gz .` 解压进入 `leap_oauth_sdk-0.7.1/examples/`。正式发布后可从 PyPI 安装指定版本。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.7.0"
+python -m pip install "leap-oauth-sdk==0.7.1"
 ```
 
 从 0.5 系列升级前请核对已退役的人员接口，见[版本记录](https://github.com/Llugaes/leap-oauth-sdk/blob/main/CHANGELOG.md)。
 
-示例随源码包发布。运行 `python -m pip download --no-deps --no-binary leap-oauth-sdk "leap-oauth-sdk==0.7.0"`，解压 `leap_oauth_sdk-0.7.0.tar.gz`，进入 `examples/` 目录后按下文启动。
+示例随源码包发布。运行 `python -m pip download --no-deps --no-binary leap-oauth-sdk "leap-oauth-sdk==0.7.1"`，解压 `leap_oauth_sdk-0.7.1.tar.gz`，进入 `examples/` 目录后按下文启动。
 
 ## 新业务接入网页登录
 
@@ -54,7 +54,7 @@ python -m pip install "leap-oauth-sdk==0.7.0"
 从部署环境的可信配置取得本组织的签发地址 `AUTH_ISSUER` 和飞书企业标识 `FEISHU_TENANT`。同一环境的应用可以共用这两个值。请在首次启动前固定它们，避免从待验证的令牌推断租户。替换下面的示例值，生产环境从密钥管理注入本业务独有的 `COOKIE_SECRET`，至少 32 字符，在重启和多副本之间保持一致。
 
 ```bash
-python -m pip install "leap-oauth-sdk==0.7.0" fastapi uvicorn
+python -m pip install "leap-oauth-sdk==0.7.1" fastapi uvicorn
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="工单查询"
 export APP_DEVELOPER=alice.dev
@@ -159,7 +159,7 @@ python -m uvicorn web_login:app --host 127.0.0.1 --port 8000 --no-access-log
 
 只有签发端已允许本业务域名，且业务能接受明文站点的会话冒用和内容篡改风险时才启用。办公网页面及其 Cookie、普通请求、业务数据仍可能暴露。员工须在可信 HTTPS 窗口核对地址、开发者、操作人、项目和目标。只在该窗口填入或领取密钥。对普通 HTTP 页面、日志、URL 和返回值里的敏感数据，SDK 无法补救。
 
-1. 安装 `python -m pip install 'leap-oauth-sdk[office-http]==0.7.0'`。沿用中转配置，保持签发端 HTTPS。为此站单独设置 `APP_ORIGIN=http://app.example.com`、`LEAP_WEB_MODE=relay` 和 `LEAP_RELAY_ALLOW_HTTP=1`。使用稳定的专用 `COOKIE_SECRET` 和共享登录存储，避免同一主机承载其他站点。
+1. 安装 `python -m pip install 'leap-oauth-sdk[office-http]==0.7.1'`。沿用中转配置，保持签发端 HTTPS。为此站单独设置 `APP_ORIGIN=http://app.example.com`、`LEAP_WEB_MODE=relay` 和 `LEAP_RELAY_ALLOW_HTTP=1`。使用稳定的专用 `COOKIE_SECRET` 和共享登录存储，避免同一主机承载其他站点。
 2. 仅首次启用 HTTP 中转时，由 `APP_DEVELOPER` 指定的开发者在签发端 HTTPS 窗口核对站点并填入 16 位部署指纹。同配置升级和扩容沿用原登记。普通员工、直连和 HTTPS 中转免填。浏览器须允许弹窗、Web Crypto 及写入剪贴板。HTTP 会话最长 120 秒，敏感操作超时后重新发起。普通员工无法抢先登记。
 
 在业务容器或受信发布终端执行下列命令。终端须使用该部署的 `AUTH_ISSUER`、`FEISHU_TENANT`、`APP_DEVELOPER`、`COOKIE_SECRET` 和上面的 HTTP 中转配置。命令只在本地计算指纹，无需联网或连接数据库。使用密钥管理注入原密钥，避免将密钥放进命令行。
@@ -248,7 +248,9 @@ async def members(accounts, directory):
 
 ### 账号迁移
 
-SDK 保留 `User(authority, account)` 兼容原协议。新业务读取 `employee_account(user)`。原生账号可为 `feishu:user_id:42`，另一个目录可以给出 `Exact.Name2`。仅升级 SDK 且继续使用原来源时，保留原授权数据。实际更换账号来源时，先导出完整、可信、带在职状态的两份目录，按业务中已有的账号检查匹配结果。
+跨续签保存任务归属、幂等键和成员绑定时，用 `(user.authority, employee_subject(user))`。从 `leap_oauth_sdk` 导入 `employee_subject`。在同一个签发方和租户内，Sakamoto 的结果始终是签名主体，只有用户名的 Provider 返回该 Provider 的原始账号。读取旧数据时用 `employee_aliases(user)` 或已核实的绑定查找同一人。处理重试和下载时仍需复核当前权限。无法确认旧单归属时，先核实原记录再决定能否创建新单。
+
+SDK 保留 `User(authority, account)` 兼容原协议。`employee_account(user)` 返回当次凭证首选账号，目录暂时无法确认用户名时会回到原始账号。原生账号可为 `feishu:user_id:42`，另一个目录可以给出 `Exact.Name2`。仅升级 SDK 且继续使用原来源时，保留原授权数据。实际更换账号来源时，先导出完整、可信、带在职状态的两份目录，按业务中已有的账号检查匹配结果。
 
 ```python
 from leap_oauth_sdk.account_migration import plan_accounts
@@ -438,7 +440,7 @@ async def add_member(request, account, expected_version):
 - **存量会话**。双向保留原格式可使用下文的 `CookieCodec`。只需单向迁入 SDK 格式时，继续使用 `legacy_loader`。成功验票后通过 `auth.current_cookie_session(request)` 读取本请求会话及 `extra` 中的 CSRF 等应用字段。
 - **部门展示**。搜索和批量回显中的 `candidate.departments` 按原顺序提供 `DirectoryDepartment(id, name)`。页面默认只展示姓名和邮箱，部门缺省时隐藏。原 `candidate.department_path` 仍是过滤空值、去掉首尾空白后的名称元组。
 - **Keystone**。从顶层导入 `KeystoneProvider`，受信网关后的登录类应用可改用 `Auth(KeystoneProvider(authority="company", app_id="reports"))`，网关需覆盖外来身份头且后端只允许网关访问。若具备同来源且按查看人过滤的目录，可将其作为 `directory=` 参数传入。网关身份头本身只负责员工身份。需要搜人和授权复核的应用在启动时通过 `auth.directory.require(...)` 核对能力。
-- **账号和证明**。`User` 只保存资料。业务授权按 `(user.authority, employee_account(user))` 精确定位。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
+- **账号和证明**。`User` 只保存资料。业务授权用 `(user.authority, employee_subject(user))` 精确定位，并在写入时核实同人的历史授权。来源在启动时配置，同一个值必须始终对应相同的签发方、租户和账号规则。变更来源时先转换存量授权。SDK 不分配 ID。旧授权另有指纹时，按原规则核对 `actor.binding` 与目标的 `binding`。
 - **写入**。在同一请求中先完成异步认证，同步处理器可以调用 `auth.current_actor(request)`。`members.add` 由业务实现，在本次操作中使用刚复核的目标。每次新授权都要重新解析目标。锁内写前调用 `actor.require_current()`，重读业务权限并检查版本。`actor.has_platform_owner()` 只反映已验证的平台证明。认证必须在发响应头前完成。请求结束、检测到断连或票据过期后，证明失效。Cookie 入口取已校验访问票和登录会话中较早的到期时间。后台任务要独立授权。
 
 `require_employee` 一次返回请求证明。原有的 `await auth.require_user(request)` 和同步 `auth.current_actor(request)` 继续可用。凭据头在认证时绑定到请求，检查到变化后，恢复原值也无法复用旧证明。自定义 Provider 默认绑定 Cookie 与 Authorization，可在类上声明 `credential_headers = frozenset({b"cookie"})` 等小写字节头名，覆盖实际使用的全部身份头。
@@ -515,7 +517,7 @@ async def current_employee(request):
 从同版源码包取出 `examples/resource_servers.py` 和 `examples/obo_call.py`。每个示例代表一个独立服务，分别使用未登记的 HTTPS 域名。应用名 `reports` 与签名配置对应。三个入口都在原业务路径验收。
 
 ~~~bash
-python -m pip install "leap-oauth-sdk==0.7.0" fastapi uvicorn "mcp>=1.26,<2"
+python -m pip install "leap-oauth-sdk==0.7.1" fastapi uvicorn "mcp>=1.26,<2"
 export APP_ORIGIN=https://app.example.com
 export APP_NAME="Example Reports"
 export APP_DEVELOPER=alice.dev

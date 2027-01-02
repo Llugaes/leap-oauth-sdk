@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from leap_oauth_sdk import Candidate, OAuthSDKError, User, role_key
+from leap_oauth_sdk import Candidate, OAuthSDKError, User, employee_subject, role_key
 from leap_oauth_sdk.account_migration import plan_employee_migration
 from leap_oauth_sdk.accounts import employee_account, employee_aliases
 from leap_oauth_sdk.keystone import KeystoneUser
@@ -40,6 +40,22 @@ def test_old_and_signed_native_accounts_keep_their_protocol_keys(key):
         employee_aliases(SimpleNamespace(username="untrusted", account="old"))
 
 
+def test_employee_subject_survives_renewal_without_username(key):
+    _, named = native(key, username="employee.one")
+    _, original = native(key)
+    users = [native_user("issuer/tenant", item) for item in (named, original, named)]
+    assert [employee_account(user) for user in users] == [
+        "employee.one",
+        original.person_key,
+        "employee.one",
+    ]
+    assert {employee_subject(item) for item in (original, named, *users)} == {original.person_key}
+    assert employee_subject(KeystoneUser("app", "Exact.Name")) == "Exact.Name"
+    assert employee_subject(replace(users[0], account="other")) != original.person_key
+    with pytest.raises(TypeError):
+        employee_subject(named.raw_claims)
+
+
 @pytest.mark.parametrize("value", [None, [], "Case", " user", "x@example.com", "feishu:user_id:o"])
 def test_invalid_native_username_cannot_become_an_account(key, value):
     with pytest.raises(OAuthSDKError):
@@ -56,7 +72,9 @@ def test_directory_account_binding_is_explicit_and_exact():
     grant = reader.resolve_for_grant(user_id="u1")
     expected = ("employee.one", person.person_key)
     assert employee_aliases(person) == employee_aliases(grant) == expected
-    assert employee_aliases(directory_candidate("authority", person)) == expected
+    candidate = directory_candidate("authority", person)
+    assert employee_aliases(candidate) == expected
+    assert employee_subject(candidate) == employee_subject(grant) == person.person_key
     assert person.to_dict()["username"] == "employee.one"
 
 

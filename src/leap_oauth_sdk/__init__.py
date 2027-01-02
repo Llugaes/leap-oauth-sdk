@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .accounts import employee_account, employee_aliases
+from .accounts import employee_account, employee_aliases, employee_subject
 from .app_access import AppAccess, ResourceEndpoint
 from .browser import (
     ROTATION_IN_PROGRESS,
@@ -84,7 +84,7 @@ from .tokens import (
 )
 from .web import WebAuth, WebSession
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 
 def static_dir() -> Path:
@@ -183,6 +183,7 @@ __all__ = [
     "delegated_token",
     "employee_account",
     "employee_aliases",
+    "employee_subject",
     "for_app",
     "require_proof",
     "role_key",

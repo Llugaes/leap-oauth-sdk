@@ -36,5 +36,14 @@ def employee_aliases(value: object) -> tuple[str, ...]:
 
 
 def employee_account(value: object) -> str:
-    """Return the business key, retaining the original key for pre-username identities."""
+    """Return the preferred account for this proof. It can change on renewal."""
     return employee_aliases(value)[0]
+
+
+def employee_subject(value: object) -> str:
+    """Return the provider's original employee key, independent of optional aliases.
+
+    Scope stored values by the verified authority (issuer and tenant). This key
+    identifies a task owner across renewals. It does not grant current access.
+    """
+    return employee_aliases(value)[-1]
